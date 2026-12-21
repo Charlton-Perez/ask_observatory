@@ -93,6 +93,8 @@
 .possible { background: #fdeceb; color: #8e0915; border: 1px solid #f0c8c5; }
 .near     { background: #f3efe9; color: #5a4a45; border: 1px solid #ddd3c8; }
 .notable  { background: #fff; color: #5a4a45; border: 1px solid #ddd3c8; }
+.unusual  { background: #fff4e0; color: #7a4a00; border: 1px solid #f0d6a8; }
+.frost    { background: #e8f1fb; color: #1f4e79; border: 1px solid #c4d8ee; }
 
 .summary {
   font-size: 0.88rem;

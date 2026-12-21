@@ -94,7 +94,7 @@ def main():
     print(f"Forecast from {outlook['forecast_issued']} · site {loc.get('id')} "
           f"({loc.get('lat')}, {loc.get('lon')}, {loc.get('altitude')} m) · observations to {outlook['observations_to']}\n")
     for item in outlook["items"]:
-        print(f"  [{item['level']:>8} · {item['scope']:<11}] {item['text']}\n")
+        print(f"  [{item['badge']}] {item['text']}\n")
     print(f"  {outlook['summary']}\n")
     print("  date        Tx p50 (p10–p90)       Tn p50 (p10–p90)       RR p50 (p10–p90)       avg Tx/Tn/RR")
     for d in outlook["days"]:

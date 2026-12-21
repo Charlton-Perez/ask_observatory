@@ -43,6 +43,21 @@ v2 lives on the `v2` branch. Vercel deploys it as a preview alongside the live `
      - **Wettest month:** observed rain plus the summed daily medians (likely), or plus the summed 90th percentiles (outside chance). The day the record would be passed is named.
      - **Warmest/coldest month by mean temperature:** observed plus forecast plus 1991–2020 averages for the remainder, once at least 60% of the month is known.
      - No chance is quoted for month totals, because summed percentiles aren't a percentile of the sum.
+   - **Named days:** Christmas Day, Boxing Day and New Year's Day are compared with that date's own history: max (high/low), min (high/low) and rain. Items say, for example, "an outside chance … could be the warmest Christmas Day on record … at the forecast value it would be the second-warmest". If the median would rank in the top 3 with under a 10% chance of a record, the item says "would make it the second-…" and has a "Christmas Day top 3" badge.
+   - **Two-day rain:** RR2 = RR[D] + RR[D+1] (09 UTC D → 09 UTC D+2), from the forecast's 48 h total, which has real percentiles of the total. It is checked against the monthly and all-time two-day records and the time-of-year percentiles, so a storm straddling 09 UTC isn't missed. It is shown only if neither day has its own rain item.
+   - **Unusual for the time of year:** the forecast median is compared with percentiles of observations within **±2 days of the date** (a 5-day window).
+     - Applies to max (warm/cold), min (mild/cold), rain and two-day rain.
+     - Flagged beyond the **5th/95th** percentile ("unusually") or the 1st/99th ("exceptionally"). Rain needs at least 1 mm.
+     - The trigger uses the full record (1908 to last year). The sentence quotes the share of days this extreme both since 1908 and in 1991–2020, e.g. "Only about 2% of days between 22 and 26 December since 1908 have been this mild (about 3% in 1991–2020)". Beyond any observed value it says "None of the days … has been this mild; the highest was …".
+     - One item per variable, listing the other days. Not shown for a day and variable already covered by a record item.
+   - **Late/early air frost** (Tn < 0 °C):
+     - **Spring (Mar–Jun):** flagged if the night is later than the last spring frost in at least 75% of years.
+     - **Autumn (Aug–Nov):** flagged if the night is earlier than the first autumn frost in at least 75% of years, and only before this autumn's first frost.
+     - Needs at least a 10% chance (likely ≥ 50%).
+     - Quotes the share of years, the most recent year and the extreme, e.g. a frost on 12 May: only 4% of springs since 1908, most recently 2020; latest 31 May 1975.
+     - Only years with at most 10 missing Tn values in the half-year are counted.
+   - **Order on the card:** records (all-time, monthly, month totals, named days), then unusual-for-time-of-year and frost items, then year/season so far. At most 6 items.
+   - **Wording:** minimums are described as "the night into Friday 25 December", because Tn[D] is the minimum of the night ending 09 UTC on D.
 4. The day table shows forecast and average max, min and rain. Averages are 1991–2020 means for each date ±7 days. Under the table is a line of monthly records (highest/lowest max, highest/lowest min, wettest day) for whichever month covers most of the 7 days.
 5. Returns templated sentences (`ruao/outlook.py`). No LLM is involved, so every number comes from the forecast or the record.
 
@@ -52,6 +67,10 @@ v2 lives on the `v2` branch. Vercel deploys it as a preview alongside the live `
 - `metoffice_raw/` (local debugging) is git-ignored.
 - The card shows "Forecast data supplied by the Met Office" (cl. 2.6) and says the outlook is not a Met Office product (cl. 3.6–3.7, 2.9.11).
 - The API key is server-side only (cl. 1.9).
+
+### Public card page
+
+`/outlook` shows only the card, with no token and no chat. It calls `GET /api/outlook` with no query string. With `?token=…` the endpoint behaves as before. Any other query string gets a 400 *before* the Met Office is called, so random parameters can't bypass the CDN cache and use up the 55 calls a day. Set `OUTLOOK_PUBLIC=0` in Vercel to make the outlook token-only again. The public response is our derived outlook with attribution, not the raw feed.
 
 ## Setup
 

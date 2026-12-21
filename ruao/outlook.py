@@ -50,8 +50,11 @@ ATTRIBUTION = "Forecast data supplied by the Met Office."
 DISCLAIMER = ("Outlook produced by the University of Reading from Met Office forecast data and the "
               "observatory record. It is not a Met Office product, and forecasts are not certain.")
 
-LEVEL_RANK = {"likely": 3, "possible": 2, "near": 1}
-SCOPE_RANK = {"all_time": 4, "month_total": 3, "monthly": 3, "year": 2, "season": 1}
+LEVEL_RANK = {"likely": 3, "possible": 2, "near": 1, "exceptional": 3, "unusual": 2}
+SCOPE_RANK = {"all_time": 4, "month_total": 3, "monthly": 3, "named_day": 2.5, "year": 2, "season": 1,
+              "frost": 0, "unusual": 0}
+RECORD_SCOPES = ("all_time", "month_total", "monthly", "named_day")
+SO_FAR_SCOPES = ("year", "season")
 
 # Daily record kinds, in priority order: quantity, superlative, noun, all-time
 # phrase, verb ("Friday could be the warmest day" / "could see the lowest pressure").
@@ -75,7 +78,13 @@ KIND_TEXT = {
                  "the largest daily temperature range ever recorded at the observatory", "see"),
     "Tdiur_lo": ("temperature range", "smallest", "daily temperature range",
                  "the smallest daily temperature range ever recorded at the observatory", "see"),
+    "RR2_hi": ("rainfall", "wettest", "two days", "the wettest two days ever recorded at the observatory", "be"),
 }
+
+# Named-day records: superlative and suffix ("the highest Christmas Day minimum").
+NAMED_KINDS = {"Tx_hi": ("warmest", ""), "Tx_lo": ("coldest", ""), "Tn_hi": ("highest", " minimum"),
+               "Tn_lo": ("lowest", " minimum"), "RR_hi": ("wettest", "")}
+ORDINALS = {2: "second", 3: "third"}
 KIND_RANK = {k: i for i, k in enumerate(KIND_TEXT)}
 # "Of the year / season so far" items; the derived and minor variables only
 # count when they reach an actual record, to keep the list from filling up.
@@ -101,6 +110,27 @@ def _d(iso):
 def day_label(iso):
     d = _d(iso)
     return f"{d.strftime('%A')} {d.day} {MONTH_NAMES[d.month - 1]}"
+
+
+def two_day_label(iso):
+    """'Wednesday 23 and Thursday 24 December' / 'Thursday 31 December and Friday 1 January'."""
+    a, b = _d(iso), _d(iso) + timedelta(days=1)
+    if a.month == b.month:
+        return f"{a.strftime('%A')} {a.day} and {b.strftime('%A')} {b.day} {MONTH_NAMES[b.month - 1]}"
+    return f"{day_label(iso)} and {day_label(b.isoformat())}"
+
+
+def when_label(iso, field):
+    """How a forecast day is named: Tn is the minimum of the night ending 09 UTC on the day."""
+    if field == "Tn":
+        return f"the night into {day_label(iso)}"
+    if field == "RR2":
+        return two_day_label(iso)
+    return day_label(iso)
+
+
+def _cap(text):
+    return text[:1].upper() + text[1:]
 
 
 def short_date(iso):
@@ -165,10 +195,13 @@ def _window_end(day_iso, field):
 
 # ── Daily records ─────────────────────────────────────────────────────────────
 
-def chance_text(p):
-    """'around a 30% chance', 'less than a 5% chance', 'around an 80% chance'."""
+def chance_text(p, below=None):
+    """'around a 30% chance', 'less than a 5% chance', 'around an 80% chance'.
+    below: for items defined by a chance under this threshold, never round up to it."""
     if p < 0.05:
         return "less than a 5% chance"
+    if below is not None and p < below and round(p * 10) / 10 >= below:
+        return f"less than a {round(below * 100)}% chance"
     if p > 0.95:
         return "more than a 95% chance"
     pct = int(round(p * 10)) * 10
@@ -271,6 +304,73 @@ def _daily_candidates(forecast, records, now):
     return out
 
 
+def _named_day_candidates(forecast, records, now):
+    """Named days (Christmas Day, …) against that date's own history."""
+    named = records.get("named_days") or {}
+    names = named.get("names") or {}
+    last_obs = records.get("last_obs", {})
+    out = []
+    for day in forecast["days"]:
+        iso = day["date"]
+        md = iso[5:]
+        if md not in names or not _within_display(iso, now):
+            continue
+        for kind in NAMED_KINDS:
+            field, direction = split_kind(kind)
+            fc = day.get(field)
+            history = (named.get(md) or {}).get(field) or []
+            if (not fc or fc.get("central") is None or not history or _window_end(iso, field) <= now
+                    or (last_obs.get(field) and iso <= last_obs[field])):
+                continue
+            entries = history if direction == "hi" else list(reversed(history))
+            entries = sorted(entries, key=lambda e: ((-e["value"]) if direction == "hi" else e["value"], e["date"]))
+            c = fc["central"]
+            p = chance(fc, entries[0]["value"], direction)
+            if p is None:
+                p = 0.6 if _beats(kind, c, entries[0]["value"]) else 0.0
+            rank = 1 + sum(1 for e in entries if (e["value"] > c if direction == "hi" else e["value"] < c))
+            if p >= LIKELY_CHANCE:
+                level = "likely"
+            elif p >= POSSIBLE_CHANCE:
+                level = "possible"
+            elif rank <= 3 and not (field == "RR" and c < 1.0):
+                level = "near"
+            else:
+                continue
+            out.append({"type": "daily", "date": iso, "kind": kind, "field": field, "scope": "named_day",
+                        "level": level, "chance": p, "forecast": fc, "entries": entries[:3],
+                        "rank": rank, "name": names[md], "since": None})
+    return out
+
+
+def named_day_sentence(f):
+    kind, field = f["kind"], f["field"]
+    quantity = KIND_TEXT[kind][0]
+    sup, suffix = NAMED_KINDS[kind]
+    fc = f["forecast"]
+    when = f"{f['name']} ({day_label(f['date'])})"
+    if field == "Tn":
+        when = f"the night into {when}"
+    c = fmt(fc["central"], field)
+    rng = ""
+    if fc.get("low") is not None and fc.get("high") is not None:
+        rng = f" (likely range {fmt_range(fc['low'], fc['high'], field)})"
+    rain_window = " in the 24 hours from 09 UTC" if field == "RR" else ""
+    rec = record_text(f["entries"], field)
+    odds = chance_text(f["chance"], below=POSSIBLE_CHANCE if f["level"] == "near" else None)
+    record_name = f"the {sup} {f['name']}{suffix} on record"
+    ranked = f"the {ORDINALS[f['rank']]}-{sup} {f['name']}{suffix} on record" if f["rank"] in ORDINALS else None
+    if f["level"] in ("likely", "possible"):
+        lead = (f"**{_cap(when)}** could be {record_name}" if f["level"] == "likely"
+                else f"There is an outside chance **{when}** could be {record_name}")
+        text = f"{lead}: forecast {quantity} **{c}**{rain_window}{rng}, with {odds} of reaching the record of **{rec}**."
+        if ranked and f["level"] == "possible":
+            text += f" At the forecast value it would be {ranked}."
+        return text
+    return (f"**{_cap(when)}**: the forecast {quantity} of **{c}**{rain_window}{rng} would make it {ranked} "
+            f"(record **{rec}**; {odds} of reaching it).")
+
+
 def _select_daily(candidates):
     """At most one statement per (day, kind) and one per record.
 
@@ -307,8 +407,10 @@ def _select_daily(candidates):
 
 def daily_sentence(f):
     kind, field, scope = f["kind"], f["field"], f["scope"]
+    if scope == "named_day":
+        return named_day_sentence(f)
     quantity, sup, noun, all_time, verb = KIND_TEXT[kind]
-    when = day_label(f["date"])
+    when = when_label(f["date"], field)
     fc = f["forecast"]
     c = fmt(fc["central"], field)
     rec = record_text(f["entries"], field)
@@ -316,7 +418,7 @@ def daily_sentence(f):
     rng = ""
     if fc.get("low") is not None and fc.get("high") is not None:
         rng = f" (likely range {fmt_range(fc['low'], fc['high'], field)})"
-    rain_window = " in the 24 hours from 09 UTC" if field == "RR" else ""
+    rain_window = {"RR": " in the 24 hours from 09 UTC", "RR2": " in the 48 hours from 09 UTC"}.get(field, "")
     odds = chance_text(f["chance"]) if f.get("chance") is not None else None
     since = f" (records from {f['since']})" if f.get("since") else ""
 
@@ -330,25 +432,283 @@ def daily_sentence(f):
         subject = f"the {sup} {noun} of {_d(f['date']).year} so far"
 
     if scope in ("year", "season"):
-        text = (f"**{when}** could {verb} {subject}: forecast {quantity} **{c}**{rain_window}{rng}, "
+        text = (f"**{_cap(when)}** could {verb} {subject}: forecast {quantity} **{c}**{rain_window}{rng}, "
                 f"compared with {rec}.")
     elif f["level"] in ("likely", "possible"):
-        lead = f"**{when}** could {verb} {subject}" if f["level"] == "likely" else \
+        lead = f"**{_cap(when)}** could {verb} {subject}" if f["level"] == "likely" else \
                f"There is an outside chance **{when}** could {verb} {subject}"
         text = (f"{lead}: forecast {quantity} **{c}**{rain_window}{rng}, with {odds} of reaching "
                 f"the record of **{rec}**.")
     else:  # near, monthly only
+        odds = chance_text(f["chance"], below=POSSIBLE_CHANCE)
         gap = abs(f["entries"][0]["value"] - fc["central"])
         if field in NEAR_MARGIN and gap <= NEAR_MARGIN[field]:
-            text = (f"**{when}**: the forecast {quantity} of **{c}**{rng} is close to the {month} record "
+            text = (f"**{_cap(when)}**: the forecast {quantity} of **{c}**{rng} is close to the {month} record "
                     f"of **{rec}** ({odds} of reaching it).")
         else:
-            text = (f"**{when}**: the forecast {quantity} of **{c}**{rain_window} would rank among the "
-                    f"three {sup} {month} {noun}s on record{since} (record **{rec}**).")
+            plural = noun if noun.endswith("days") else noun + "s"
+            text = (f"**{_cap(when)}**: the forecast {quantity} of **{c}**{rain_window} would rank among the "
+                    f"three {sup} {month} {plural} on record{since} (record **{rec}**).")
 
     if f.get("also"):
         verb = "also do so" if scope in ("year", "season") else "also reach it"
-        text += f" {_join([day_label(d) for d in f['also']])} could {verb}."
+        text += f" {_cap(_join([when_label(d, field) for d in f['also']]))} could {verb}."
+    return text
+
+
+# ── Unusual for the time of year ─────────────────────────────────────────────
+
+# kind: (temperature word or None, noun, quantity, comparative)
+UNUSUAL_KINDS = {
+    "Tx_hi": (None, "day", "maximum"),
+    "Tx_lo": ("cold", "day", "maximum"),
+    "Tn_hi": (None, "night", "minimum"),
+    "Tn_lo": ("cold", "night", "minimum"),
+    "RR_hi": ("wet", "day", "rainfall"),
+    "RR2_hi": ("wet", "two days", "rainfall"),
+}
+UNUSUAL_PCT = 5          # beyond the 5th / 95th percentile: "unusually"
+EXCEPTIONAL_PCT = 1      # beyond the 1st / 99th: "exceptionally"
+MIN_UNUSUAL_RAIN = 1.0   # mm: don't call a dry-season drizzle unusually wet
+
+
+def _warm_word(iso):
+    return "mild" if _d(iso).month in (11, 12, 1, 2, 3) else "warm"
+
+
+def share_beyond(value, table, levels, direction):
+    """Fraction of the climatology at or beyond value (≥ for "hi", ≤ for "lo"),
+    interpolated between the stored percentiles; 0 beyond the extreme value."""
+    q = table["q"]
+    if direction == "hi":
+        if value > table["max"][0]:
+            return 0.0
+        points = list(zip(q, levels)) + [(table["max"][0], 100.0)]
+        below = 0.0
+        for (v0, l0), (v1, l1) in zip(points, points[1:]):
+            if value >= v1:
+                below = l1
+            elif value >= v0:
+                below = l0 if v1 == v0 else l0 + (l1 - l0) * (value - v0) / (v1 - v0)
+                break
+        return max(0.0, 1 - below / 100)
+    if value < table["min"][0]:
+        return 0.0
+    points = [(table["min"][0], 0.0)] + list(zip(q, levels))
+    at_or_below = 1.0
+    for (v0, l0), (v1, l1) in zip(points, points[1:]):
+        if value <= v0:
+            at_or_below = l0
+            break
+        if value <= v1:
+            at_or_below = l0 + (l1 - l0) * (value - v0) / (v1 - v0) if v1 != v0 else l1
+            break
+    else:
+        at_or_below = 100.0
+    return min(1.0, at_or_below / 100)
+
+
+def _pct_level(value, table, levels, direction):
+    q = dict(zip(levels, table["q"]))
+    if direction == "hi":
+        if value >= q[100 - EXCEPTIONAL_PCT]:
+            return "exceptional"
+        return "unusual" if value > q[100 - UNUSUAL_PCT] else None
+    if value <= q[EXCEPTIONAL_PCT]:
+        return "exceptional"
+    return "unusual" if value < q[UNUSUAL_PCT] else None
+
+
+def _unusual_candidates(forecast, records, now, covered):
+    pct = records.get("percentiles")
+    if not pct:
+        return []
+    levels = pct["levels"]
+    last_obs = records.get("last_obs", {})
+    out = []
+    for day in forecast["days"]:
+        iso = day["date"]
+        if not _within_display(iso, now):
+            continue
+        for kind in UNUSUAL_KINDS:
+            field, direction = split_kind(kind)
+            fc = day.get(field)
+            full = (pct["full"].get(field) or {}).get(iso[5:])
+            if (not fc or fc.get("central") is None or not full or (iso, kind) in covered
+                    or _window_end(iso, field) <= now or (last_obs.get(field) and iso <= last_obs[field])):
+                continue
+            c = fc["central"]
+            if field in ("RR", "RR2") and c < MIN_UNUSUAL_RAIN:
+                continue
+            level = _pct_level(c, full, levels, direction)
+            if not level:
+                continue
+            normal = (pct["normal"].get(field) or {}).get(iso[5:])
+            out.append({"type": "unusual", "scope": "unusual", "date": iso, "kind": kind, "field": field,
+                        "level": level, "forecast": fc, "chance": None,
+                        "share_full": share_beyond(c, full, levels, direction),
+                        "share_normal": share_beyond(c, normal, levels, direction) if normal else None,
+                        "extreme": full["max"] if direction == "hi" else full["min"],
+                        "full_label": pct["full"]["label"], "normal_label": pct["normal"]["label"],
+                        "half_window": pct["half_window"]})
+    # One item per kind: the rarest day, with the other flagged days in "also".
+    best = {}
+    for c in out:
+        best.setdefault(c["kind"], []).append(c)
+    items = []
+    for kind, group in best.items():
+        group.sort(key=lambda c: (c["share_full"], c["date"]))
+        top = dict(group[0])
+        top["also"] = sorted(c["date"] for c in group[1:])
+        items.append(top)
+    return items
+
+
+def _window_text(iso, half, field):
+    a, b = _d(iso) - timedelta(days=half), _d(iso) + timedelta(days=half)
+    if field == "RR2":
+        prefix = "two-day periods starting"
+    else:
+        prefix = "nights ending" if field == "Tn" else "days"
+    if a.month == b.month:
+        span = f"{a.day} and {b.day} {MONTH_NAMES[b.month - 1]}"
+    else:
+        span = f"{a.day} {MONTH_NAMES[a.month - 1]} and {b.day} {MONTH_NAMES[b.month - 1]}"
+    return f"{prefix} between {span}"
+
+
+def _share_text(f):
+    if f < 0.01:
+        return "fewer than 1 in 100"
+    return f"about {round(f * 100)}%"
+
+
+def unusual_sentence(f):
+    kind, field, iso = f["kind"], f["field"], f["date"]
+    word, noun, quantity = UNUSUAL_KINDS[kind]
+    word = word or _warm_word(iso)
+    adverb = "exceptionally" if f["level"] == "exceptional" else "unusually"
+    fc = f["forecast"]
+    rng = ""
+    if fc.get("low") is not None and fc.get("high") is not None:
+        rng = f" (likely range {fmt_range(fc['low'], fc['high'], field)})"
+    rain_window = {"RR": " in the 24 hours from 09 UTC", "RR2": " in the 48 hours from 09 UTC"}.get(field, "")
+    when = when_label(iso, field)
+    article = "an" if adverb[0] in "aeiou" else "a"
+    subject = f"{adverb} {word} {noun}" if noun == "two days" else f"{article} {adverb} {word} {noun}"
+    text = (f"**{_cap(when)}** could be {subject} for the time of year: forecast {quantity} "
+            f"**{fmt(fc['central'], field)}**{rain_window}{rng}. ")
+    window = _window_text(iso, f["half_window"], field)
+    direction = split_kind(kind)[1]
+    this = f"this {word}"
+    if f["share_full"] == 0:
+        extreme_word = "highest" if direction == "hi" else "lowest"
+        text += (f"None of the {window} {f['full_label']} has been {this}; the {extreme_word} was "
+                 f"{fmt(f['extreme'][0], field)} ({_when({'date': f['extreme'][1]})}).")
+    else:
+        normal = f["share_normal"]
+        if normal is None:
+            tail = ""
+        elif normal == 0:
+            tail = f" (none {f['normal_label']})"
+        else:
+            tail = f" ({_share_text(normal)} {f['normal_label']})"
+        share = f["share_full"]
+        lead = "Fewer than 1 in 100" if share < 0.01 else f"Only {_share_text(share)} of"
+        text += f"{lead} {window} {f['full_label']} have been {this}{tail}."
+    if f.get("also"):
+        text += f" {_cap(_join([when_label(d, field) for d in f['also']]))} could also be {adverb} {word}."
+    return text
+
+
+# ── Late spring / early autumn air frost ──────────────────────────────────────
+
+FROST_RARITY = 0.25   # flag frosts later (earlier) than in 75% of springs (autumns)
+
+
+def _frost_candidates(forecast, records, now):
+    frost = records.get("frost")
+    if not frost:
+        return []
+    last_obs = records.get("last_obs", {})
+    out = []
+    for day in forecast["days"]:
+        iso = day["date"]
+        fc = day.get("Tn")
+        m = _d(iso).month
+        if (not fc or not _within_display(iso, now) or _window_end(iso, "Tn") <= now
+                or (last_obs.get("Tn") and iso <= last_obs["Tn"])):
+            continue
+        if 3 <= m <= 6:
+            season, history = "spring", frost["last_spring"]
+            this_side = [e for e in history if e["date"] and e["date"][5:] >= iso[5:]]
+        elif 8 <= m <= 11:
+            current = (frost.get("current") or {}).get("autumn")
+            if current and current[:4] == iso[:4]:
+                continue   # the autumn has already had its first frost
+            season, history = "autumn", frost["first_autumn"]
+            this_side = [e for e in history if e["date"] and e["date"][5:] <= iso[5:]]
+        else:
+            continue
+        if not history:
+            continue
+        rarity = len(this_side) / len(history)
+        if rarity > FROST_RARITY:
+            continue
+        p = chance(fc, -0.05, "lo")
+        if p is None:
+            p = 0.6 if fc.get("central") is not None and fc["central"] < 0 else 0.0
+        if p < POSSIBLE_CHANCE:
+            continue
+        # Latest (earliest) date on record; the first year to reach it on a tie.
+        dated = [e for e in history if e["date"]]
+        extreme = (max(dated, key=lambda e: (e["date"][5:], -e["year"])) if season == "spring"
+                   else min(dated, key=lambda e: (e["date"][5:], e["year"]))) if dated else None
+        recent = max(this_side, key=lambda e: e["year"], default=None)
+        out.append({"type": "frost", "scope": "frost", "kind": "frost_" + season, "field": "Tn", "date": iso,
+                    "season": season, "level": "likely" if p >= LIKELY_CHANCE else "possible", "chance": p,
+                    "forecast": fc, "rarity": rarity, "years": len(history),
+                    "since": history[0]["year"], "recent": recent, "extreme": extreme})
+    # One item per season: spring keeps the latest flagged night, autumn the earliest.
+    items = []
+    for season in ("spring", "autumn"):
+        group = [c for c in out if c["season"] == season]
+        if not group:
+            continue
+        group.sort(key=lambda c: (-LEVEL_RANK[c["level"]], c["rarity"]))
+        top = dict(group[0])
+        top["also"] = sorted(c["date"] for c in group[1:] if c["level"] == top["level"])
+        items.append(top)
+    return items
+
+
+def frost_sentence(f):
+    fc = f["forecast"]
+    late = f["season"] == "spring"
+    rng = ""
+    if fc.get("low") is not None and fc.get("high") is not None:
+        rng = f" (likely range {fmt_range(fc['low'], fc['high'], 'Tn')})"
+    when = when_label(f["date"], "Tn")
+    adj = "late" if late else "early"
+    text = (f"**{_cap(when)}** could bring {'a' if late else 'an'} {adj} air frost: forecast minimum "
+            f"**{fmt(fc['central'], 'Tn')}**{rng}, with {chance_text(f['chance'])} of falling below 0°C. ")
+    which = "last air frost of spring" if late else "first air frost of autumn"
+    how = "this late" if late else "this early"
+    if f["rarity"] == 0:
+        text += f"No year since {f['since']} has had its {which} {how}"
+        if f["extreme"]:
+            text += f"; the {'latest' if late else 'earliest'} was {_when({'date': f['extreme']['date']})}"
+        text += "."
+    else:
+        share = "fewer than 1%" if f["rarity"] < 0.01 else f"{round(f['rarity'] * 100)}%"
+        text += f"The {which} has come {how} in only {share} of years since {f['since']}"
+        if f["recent"]:
+            text += f", most recently {_when({'date': f['recent']['date']})}"
+        if f["extreme"]:
+            text += f"; the {'latest' if late else 'earliest'} on record was {_when({'date': f['extreme']['date']})}"
+        text += "."
+    if f.get("also"):
+        text += f" {_cap(_join([when_label(d, 'Tn') for d in f['also']]))} could also bring a frost."
     return text
 
 
@@ -517,6 +877,10 @@ def month_temp_sentence(f):
 # ── Assemble ──────────────────────────────────────────────────────────────────
 
 def sentence(f):
+    if f["type"] == "unusual":
+        return unusual_sentence(f)
+    if f["type"] == "frost":
+        return frost_sentence(f)
     if f["type"] == "month_rain":
         return month_rain_sentence(f)
     if f["type"] == "month_temp":
@@ -527,15 +891,51 @@ def sentence(f):
 def evaluate(forecast, records, now=None):
     """All findings, best first."""
     now = now or datetime.now(timezone.utc)
-    findings = _select_daily(_daily_candidates(forecast, records, now))
+    findings = _select_daily(_daily_candidates(forecast, records, now)
+                             + _named_day_candidates(forecast, records, now))
+    # A two-day rain item only if neither day has its own rain item.
+    rain_days = {d for f in findings if f.get("kind") == "RR_hi" for d in [f["date"], *f.get("also", [])]}
+    findings = [f for f in findings if f.get("kind") != "RR2_hi"
+                or not ({f["date"], (_d(f["date"]) + timedelta(days=1)).isoformat()} & rain_days)]
     for ym in _forecast_months(forecast, now):
         for f in (_month_rain(ym, forecast, records, now), _month_temperature(ym, forecast, records, now)):
             if f:
                 findings.append(f)
-    # Records first (by level, then scope), then year / season so far.
-    findings.sort(key=lambda f: (f["scope"] in ("year", "season"), -LEVEL_RANK[f["level"]],
-                                 -SCOPE_RANK[f["scope"]], KIND_RANK.get(f.get("kind"), 0), f["date"]))
+    # "Unusual for the time of year" only where no record item already covers the day.
+    covered = {(d, f.get("kind")) for f in findings if f["scope"] in RECORD_SCOPES
+               for d in [f["date"], *f.get("also", [])]}
+    unusual = _unusual_candidates(forecast, records, now, covered)
+    wet = {d for f in unusual if f["kind"] == "RR_hi" for d in [f["date"], *f["also"]]}
+    unusual = [f for f in unusual if f["kind"] != "RR2_hi"
+               or not ({f["date"], (_d(f["date"]) + timedelta(days=1)).isoformat()} & (wet | rain_days))]
+    findings += unusual + _frost_candidates(forecast, records, now)
+    findings.sort(key=_order)
     return findings
+
+
+def _group(f):
+    """0 records, 1 unusual for the time of year and frosts, 2 year / season so far."""
+    if f["scope"] in SO_FAR_SCOPES:
+        return 2
+    return 1 if f["scope"] in ("unusual", "frost") else 0
+
+
+def _order(f):
+    return (_group(f), -LEVEL_RANK[f["level"]], -SCOPE_RANK[f["scope"]], KIND_RANK.get(f.get("kind"), 0), f["date"])
+
+
+def badge(f):
+    """(label, tone) for the card."""
+    if f["scope"] == "unusual":
+        return ("Exceptional for the time of year" if f["level"] == "exceptional"
+                else "Unusual for the time of year"), "unusual"
+    if f["scope"] == "frost":
+        return ("Late frost" if f["season"] == "spring" else "Early frost"), "frost"
+    if f["scope"] in SO_FAR_SCOPES:
+        return ("Year so far" if f["scope"] == "year" else "Season so far"), "notable"
+    if f["scope"] == "named_day" and f["level"] == "near":
+        return f"{f['name']} top 3", "near"
+    return {"likely": "Record likely", "possible": "Outside chance", "near": "Near record"}[f["level"]], f["level"]
 
 
 def anomaly_summary(forecast, records, now=None):
@@ -592,17 +992,23 @@ def build_outlook(forecast, records, now=None):
     now = now or datetime.now(timezone.utc)
     findings = evaluate(forecast, records, now)
     items = [{"date": f["date"], "level": f["level"], "scope": f["scope"], "type": f["type"],
-              "text": sentence(f)} for f in findings[:MAX_ITEMS]]
+              "badge": badge(f)[0], "tone": badge(f)[1], "text": sentence(f)} for f in findings[:MAX_ITEMS]]
 
     future_days = [d for d in forecast["days"]
                    if _window_end(d["date"], "Tx") > now and _within_display(d["date"], now)]
-    records_only = [f for f in findings if f["scope"] not in ("year", "season")]
+    records_only = [f for f in findings if f["scope"] in RECORD_SCOPES]
     if any(f["level"] == "likely" for f in records_only):
         headline = "Records could fall in the days ahead"
     elif any(f["level"] == "possible" for f in records_only):
         headline = "An outside chance of a record in the days ahead"
-    elif any(f["level"] == "near" for f in findings):
+    elif any(f["level"] == "near" for f in records_only):
         headline = "Close to records in the days ahead"
+    elif any(f["scope"] == "frost" for f in findings):
+        headline = ("A late frost is possible in the days ahead" if any(
+            f["scope"] == "frost" and f["season"] == "spring" for f in findings)
+            else "An early frost is possible in the days ahead")
+    elif any(f["scope"] == "unusual" for f in findings):
+        headline = "Unusual weather for the time of year in the days ahead"
     else:
         headline = f"No records in sight for the next {len(future_days)} days"
 

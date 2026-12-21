@@ -13,6 +13,8 @@ Observatory day conventions (Tx and RR checked against the record, e.g. the
   Tn[D] = minimum over 09 UTC D-1 → 09 UTC D     (standard UK convention, assumed)
   Tbar[D] = (Tx[D] + Tn[D]) / 2, Tdiur[D] = Tx[D] - Tn[D]   (checked: 43,000 days)
   Pmsl[D] = sea-level pressure at 09 UTC D
+  RR2[D] = RR[D] + RR[D+1] = rainfall over 09 UTC D → 09 UTC D+2 (forecast 48 h total;
+           its percentiles are those of the 48 h total, not a sum of daily percentiles)
   skz[D] = sunshine 00 → 24 UTC D (electronic sensor, same WMO definition as
            the forecast; the Campbell–Stokes sss reads well below it in winter)
   ggx_ms[D] = max gust 00 → 24 UTC D
@@ -51,15 +53,18 @@ P_RAIN = "lweThicknessOfPrecipitationAmountSumPt24h"
 P_SUN = "durationOfSunshineSumPt24h"           # s, 24 h ending 00 UTC
 P_GUST = "windSpeedOfGust10mMaximumPt24h"      # m/s, 24 h ending 00 UTC
 P_PMSL = "airPressureAtSeaLevel"               # Pa, hourly
+P_RAIN48 = "lweThicknessOfPrecipitationAmountSumPt48h"   # m, hourly, 48 h ending at t
 REQUIRED = (P_TMAX, P_TMIN, P_RAIN)
-OPTIONAL = (P_SUN, P_GUST, P_PMSL)
+OPTIONAL = (P_SUN, P_GUST, P_PMSL, P_RAIN48)
 PARAMETERS = REQUIRED + OPTIONAL
-FIELDS = ("Tx", "Tn", "RR", "Tbar", "Tdiur", "skz", "ggx_ms", "Pmsl")
+FIELDS = ("Tx", "Tn", "RR", "Tbar", "Tdiur", "skz", "ggx_ms", "Pmsl", "RR2")
 
 # Start of each observatory-day window relative to 00 UTC on day D, in hours
 # (each window is 24 h). Used to decide when a day's value is no longer a forecast.
 # Tbar and Tdiur need Tx, so they close with it; Pmsl is the 09 UTC reading.
-WINDOWS = {"Tx": 9, "RR": 9, "Tn": 9 - 24, "Tbar": 9, "Tdiur": 9, "skz": 0, "ggx_ms": 0, "Pmsl": 9 - 24}
+# RR2 (48 h from 09 UTC D) is given the start that makes its window end at 09 UTC D+2.
+WINDOWS = {"Tx": 9, "RR": 9, "Tn": 9 - 24, "Tbar": 9, "Tdiur": 9, "skz": 0, "ggx_ms": 0, "Pmsl": 9 - 24,
+           "RR2": 9 + 24}
 
 KELVIN = 273.15
 PERCENTILES = [5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 75, 80, 85, 90, 95]
@@ -181,6 +186,9 @@ def observatory_days(response):
             v["skz"] = [max(0.0, x) / 3600 for x in optional[P_SUN][midnight_next]]
         if midnight_next in optional.get(P_GUST, {}):
             v["ggx_ms"] = list(optional[P_GUST][midnight_next])
+        rr2_key = _t(midnight + timedelta(hours=57))
+        if rr2_key in optional.get(P_RAIN48, {}):
+            v["RR2"] = [max(0.0, x) * 1000 for x in optional[P_RAIN48][rr2_key]]
         nine = _t(midnight + timedelta(hours=9))
         if nine in optional.get(P_PMSL, {}):
             v["Pmsl"] = [x / 100 for x in optional[P_PMSL][nine]]

@@ -461,5 +461,180 @@ class BuildOutlookTests(unittest.TestCase):
         self.assertIn("warmest December day on record", out["items"][0]["text"])
 
 
+
+
+# ── Time of year, named days, two-day rain, frost ───────────────────────────────
+
+LEVELS = [0.5, 1, 2, 5, 10, 25, 50, 75, 90, 95, 98, 99, 99.5]
+
+
+def pct_tables(q, hi, lo, months=("12", "01")):
+    days = [(_date(2000, 1, 1) + timedelta(days=i)).strftime("%m-%d") for i in range(366)]
+    return {md: {"n": 585, "q": q, "max": hi, "min": lo} for md in days if md[:2] in months}
+
+
+def with_climate(recs=None):
+    recs = recs or make_records()
+    tx = pct_tables([0.0, 0.3, 0.5, 1.3, 2.6, 5.4, 8.4, 10.7, 12.1, 12.7, 13.3, 14.1, 14.3],
+                    [15.1, "1911-12-26"], [-1.7, "1944-12-26"])
+    tn = pct_tables([-6.0, -5.5, -5.0, -4.0, -3.0, -0.4, 2.7, 5.7, 7.6, 8.6, 9.5, 10.4, 11.0],
+                    [12.8, "2015-12-27"], [-9.0, "1981-12-13"])
+    rr = pct_tables([0, 0, 0, 0, 0, 0, 0.3, 2.5, 6.5, 10.5, 14.0, 17.6, 20.0], [43.2, "1954-12-08"], [0.0, "1908-12-01"])
+    rr2 = pct_tables([0, 0, 0, 0, 0, 0.2, 1.5, 6.0, 13.0, 18.0, 24.0, 29.0, 33.0], [45.7, "1954-12-07"],
+                     [0.0, "1908-12-01"])
+    normal_tx = pct_tables([0.5, 1.0, 1.5, 2.0, 3.3, 5.8, 8.6, 10.9, 12.5, 13.0, 13.8, 14.3, 14.6],
+                           [15.1, "2015-12-19"], [-1.0, "2010-12-20"])
+    recs["percentiles"] = {
+        "half_window": 2, "levels": LEVELS,
+        "full": {"label": "since 1908", "Tx": tx, "Tn": tn, "RR": rr, "RR2": rr2},
+        "normal": {"label": "in 1991–2020", "Tx": normal_tx, "Tn": tn, "RR": rr, "RR2": rr2},
+    }
+    xmas_tx = [rec(14.8, "2015-12-25"), rec(12.9, "1974-12-25"), rec(12.7, "2016-12-25")] + \
+              [rec(5.0 - i * 0.05, f"{1908 + i}-12-25") for i in range(100)]
+    recs["named_days"] = {"names": {"12-25": "Christmas Day", "12-26": "Boxing Day", "01-01": "New Year's Day"},
+                          "12-25": {"Tx": sorted(xmas_tx, key=lambda e: -e["value"]),
+                                    "Tn": [rec(11.0, "2023-12-25"), rec(10.2, "1983-12-25"), rec(8.9, "2003-12-25"),
+                                           rec(-8.0, "1908-12-25")],
+                                    "RR": [rec(25.0, "1927-12-25"), rec(15.0, "1999-12-25"), rec(0.0, "1950-12-25")]}}
+    recs["monthly"]["12"]["RR2_hi"] = [rec(45.7, "1954-12-07"), rec(45.3, "1989-12-19"), rec(43.2, "1954-12-08")]
+    return recs
+
+
+class TimeOfYearTests(unittest.TestCase):
+    def items(self, days, recs=None, now=NOW):
+        return evaluate({"days": days}, recs or with_climate(), now)
+
+    def test_share_beyond(self):
+        from ruao.outlook import share_beyond
+        t = {"q": [0.0, 0.3, 0.5, 1.3, 2.6, 5.4, 8.4, 10.7, 12.1, 12.7, 13.3, 14.1, 14.3],
+             "max": [15.1, "x"], "min": [-1.7, "x"]}
+        self.assertAlmostEqual(share_beyond(12.7, t, LEVELS, "hi"), 0.05, places=3)
+        self.assertAlmostEqual(share_beyond(14.1, t, LEVELS, "hi"), 0.01, places=3)
+        self.assertEqual(share_beyond(15.5, t, LEVELS, "hi"), 0.0)
+        self.assertAlmostEqual(share_beyond(1.3, t, LEVELS, "lo"), 0.05, places=3)
+        self.assertEqual(share_beyond(-2.0, t, LEVELS, "lo"), 0.0)
+
+    def test_unusually_mild_day(self):
+        f = self.items([day("2026-12-24", tx=13.4, spread=0.7)])[0]
+        self.assertEqual((f["type"], f["level"]), ("unusual", "unusual"))
+        text = sentence(f)
+        self.assertIn("**Thursday 24 December** could be an unusually mild day for the time of year", text)
+        self.assertIn("Only about 2% of days between 22 and 26 December since 1908 have been this mild", text)
+        self.assertIn("(about 4% in 1991–2020)", text)
+
+    def test_exceptional_and_beyond_any_day(self):
+        f = self.items([day("2026-12-23", tx=14.5, spread=0.5)])[0]
+        self.assertEqual(f["level"], "exceptional")
+        self.assertIn("exceptionally mild", sentence(f))
+        self.assertIn("Fewer than 1 in 100 days", sentence(f))
+        recs = with_climate()
+        recs["monthly"]["12"]["Tx_hi"] = [rec(17.0, "1985-12-02")]
+        f = next(f for f in self.items([day("2026-12-23", tx=15.5, spread=0.3)], recs) if f["type"] == "unusual")
+        self.assertIn("None of the days between 21 and 25 December since 1908 has been this mild; the highest "
+                      "was 15.1°C (26 December 1911)", sentence(f))
+
+    def test_unusually_cold_night_wording(self):
+        f = self.items([day("2026-12-23", tn=-5.0, spread=0.5)])[0]
+        self.assertIn("**The night into Wednesday 23 December** could be an unusually cold night", sentence(f))
+        self.assertIn("nights ending between 21 and 25 December", sentence(f))
+
+    def test_record_suppresses_unusual(self):
+        findings = self.items([day("2026-12-23", tx=16.5)])
+        self.assertEqual([(f["type"], f["scope"]) for f in findings], [("daily", "monthly")])
+
+    def test_unusual_items_grouped_by_kind(self):
+        findings = self.items([day("2026-12-22", tx=13.0, spread=0.5), day("2026-12-23", tx=13.6, spread=0.5)])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual((findings[0]["date"], findings[0]["also"]), ("2026-12-23", ["2026-12-22"]))
+        self.assertIn("Tuesday 22 December could also be unusually mild", sentence(findings[0]))
+
+    def test_unusual_after_records_before_so_far(self):
+        recs = with_climate()
+        recs["year_so_far"]["Tx_hi"] = rec(12.0, "2026-03-01")   # unrealistic, to force a year item
+        findings = self.items([day("2026-12-23", tx=16.5), day("2026-12-24", tx=13.4, tn=-5.0, spread=0.5)], recs)
+        self.assertEqual([f["scope"] for f in findings][:3], ["monthly", "unusual", "unusual"])
+
+    def test_two_day_rain_record_and_unusual(self):
+        f = self.items([day("2026-12-23", rr=0.5, RR2=(46.0, 3.0))])[0]
+        self.assertEqual((f["kind"], f["scope"], f["level"]), ("RR2_hi", "monthly", "likely"))
+        self.assertIn("**Wednesday 23 and Thursday 24 December** could be the wettest December two days on record",
+                      sentence(f))
+        self.assertIn("in the 48 hours from 09 UTC", sentence(f))
+        f = self.items([day("2026-12-23", rr=0.5, RR2=(25.0, 2.0))])[0]
+        self.assertEqual((f["type"], f["kind"]), ("unusual", "RR2_hi"))
+        self.assertIn("could be unusually wet two days for the time of year", sentence(f))
+        self.assertIn("two-day periods starting between 21 and 25 December", sentence(f))
+
+    def test_two_day_rain_dropped_when_a_day_is_flagged(self):
+        findings = self.items([day("2026-12-23", rr=15.0, RR2=(25.0, 2.0)), day("2026-12-24", rr=10.0)])
+        self.assertEqual([f["kind"] for f in findings], ["RR_hi"])
+
+
+class NamedDayTests(unittest.TestCase):
+    def test_christmas_outside_chance_with_rank(self):
+        f = evaluate({"days": [day("2026-12-25", tx=14.0, spread=0.95)]}, with_climate(), NOW)[0]
+        self.assertEqual((f["scope"], f["level"], f["rank"]), ("named_day", "possible", 2))
+        text = sentence(f)
+        self.assertIn("There is an outside chance **Christmas Day (Friday 25 December)** could be the warmest "
+                      "Christmas Day on record", text)
+        self.assertIn("record of **14.8°C (25 December 2015)**", text)
+        self.assertIn("it would be the second-warmest Christmas Day on record", text)
+
+    def test_christmas_night(self):
+        f = evaluate({"days": [day("2026-12-25", tn=10.6, spread=0.8)]}, with_climate(), NOW)[0]
+        self.assertIn("**the night into Christmas Day (Friday 25 December)** could be the highest Christmas Day "
+                      "minimum on record", sentence(f))
+
+    def test_top_three_without_record_chance(self):
+        out = build_outlook({"days": [day("2026-12-25", tx=13.0, spread=0.3)]}, with_climate(), NOW)
+        item = out["items"][0]
+        self.assertEqual((item["badge"], item["level"]), ("Christmas Day top 3", "near"))
+        self.assertIn("would make it the second-warmest Christmas Day on record", item["text"])
+
+
+def frost_records():
+    recs = make_records(last_obs={"Tx": "2027-05-10", "Tn": "2027-05-11", "RR": "2027-05-10"})
+    years = range(1908, 2026)
+    # Last spring frosts: mostly April, a few in May; first autumn frosts mostly November.
+    recs["frost"] = {
+        "last_spring": [{"year": y, "date": f"{y}-{'05-15' if y in (1975, 1996, 2020) else '04-10'}"}
+                        for y in years],
+        "first_autumn": [{"year": y, "date": f"{y}-{'10-05' if y in (1919, 2003) else '11-10'}"} for y in years],
+        "current": {"spring": "2027-04-02", "autumn": None},
+    }
+    recs["monthly"]["05"] = {}
+    recs["monthly"]["10"] = {}
+    return recs
+
+
+class FrostTests(unittest.TestCase):
+    def test_late_spring_frost(self):
+        now = utc(2027, 5, 11, 12)
+        f = evaluate({"days": [day("2027-05-13", tn=-0.5, spread=1.0)]}, frost_records(), now)[0]
+        self.assertEqual((f["type"], f["level"]), ("frost", "likely"))
+        text = sentence(f)
+        self.assertIn("**The night into Thursday 13 May** could bring a late air frost", text)
+        self.assertIn("The last air frost of spring has come this late in only 3% of years since 1908, "
+                      "most recently 15 May 2020; the latest on record was 15 May 1975", text)
+
+    def test_no_flag_for_ordinary_april_frost(self):
+        now = utc(2027, 4, 1, 12)
+        recs = frost_records()
+        recs["last_obs"] = {"Tx": "2027-03-30", "Tn": "2027-03-31", "RR": "2027-03-30"}
+        recs["monthly"]["04"] = {}
+        self.assertEqual(evaluate({"days": [day("2027-04-03", tn=-2.0, spread=1.0)]}, recs, now), [])
+
+    def test_early_autumn_frost_only_before_the_first(self):
+        now = utc(2027, 10, 4, 12)
+        recs = frost_records()
+        recs["last_obs"] = {"Tx": "2027-10-02", "Tn": "2027-10-03", "RR": "2027-10-02"}
+        f = evaluate({"days": [day("2027-10-06", tn=-0.2, spread=1.0)]}, recs, now)[0]
+        self.assertIn("could bring an early air frost", sentence(f))
+        self.assertIn("The first air frost of autumn has come this early in only 2% of years since 1908, most "
+                      "recently 5 October 2003; the earliest on record was 5 October 1919.", sentence(f))
+        recs["frost"]["current"]["autumn"] = "2027-10-01"
+        self.assertEqual(evaluate({"days": [day("2027-10-06", tn=-0.2, spread=1.0)]}, recs, now), [])
+
+
 if __name__ == "__main__":
     unittest.main()

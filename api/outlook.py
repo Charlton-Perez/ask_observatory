@@ -1,17 +1,23 @@
 """GET /api/outlook?token=…  →  front-page "records to watch" outlook (JSON).
+GET /api/outlook          →  the same, for the public card page (/outlook), unless
+                             OUTLOOK_PUBLIC=0.
 
 Fetches the Met Office Site-Specific Blended Probabilistic forecast (one request)
 for the observatory, maps it onto observatory days and compares it with
 data/records.json (built by scripts/build_stats.py). The Met Office data is never stored: under the
-Weather DataHub terms it may only reach users through this application, so the
-response is only given to invite-token holders.
+Weather DataHub terms it may only reach users through this application. The
+response contains only our derived outlook (medians and 10th–90th percentiles
+for 7 days, with attribution), not the raw feed.
 
 The CDN caches responses (keyed on the full URL, including the token) for
 CACHE_SECONDS, and failures for ERROR_CACHE_SECONDS, so even a persistent
-error uses at most ~24 calls a day per CDN region, inside the free plan's 55.
+error uses at most ~24 calls a day per URL per CDN region, inside the free
+plan's 55. Any other query string is refused before calling the Met Office, so
+random parameters can't bypass the cache and use up the daily allowance.
 
-Env: METOFFICE_BLENDED_API_KEY (or METOFFICE_API_KEY), INVITE_TOKEN
-(and optionally OBSERVATORY_LAT / _LON).
+Env: METOFFICE_BLENDED_API_KEY (or METOFFICE_API_KEY), INVITE_TOKEN,
+OUTLOOK_PUBLIC (default on; "0" requires the token), and optionally
+OBSERVATORY_LAT / _LON.
 """
 
 import json
@@ -60,10 +66,18 @@ class handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        token = parse_qs(urlparse(self.path).query).get("token", [None])[0]
-        expected = os.environ.get("INVITE_TOKEN")
-        if not expected or token != expected:
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        public = os.environ.get("OUTLOOK_PUBLIC", "1") != "0"
+        if not query and public:
+            pass
+        elif set(query) == {"token"} and len(query["token"]) == 1:
+            expected = os.environ.get("INVITE_TOKEN")
+            if not expected or query["token"][0] != expected:
+                return self._send(401, {"status": "unauthorized"})
+        elif not query:
             return self._send(401, {"status": "unauthorized"})
+        else:
+            return self._send(400, {"status": "bad_request"})
         try:
             body, ttl = make_outlook()
         except Exception as e:

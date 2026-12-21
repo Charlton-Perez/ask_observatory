@@ -5,9 +5,12 @@ import styles from './Outlook.module.css'
 const LEVEL_LABEL = { likely: 'Record likely', possible: 'Outside chance', near: 'Near record' }
 const SCOPE_LABEL = { year: 'Year so far', season: 'Season so far' }
 
-const badge = it => SCOPE_LABEL[it.scope]
-  ? { label: SCOPE_LABEL[it.scope], style: 'notable' }
-  : { label: LEVEL_LABEL[it.level] ?? it.level, style: it.level }
+// The server supplies badge text and tone; the fallbacks cover older responses.
+const badge = it => it.badge
+  ? { label: it.badge, style: it.tone }
+  : SCOPE_LABEL[it.scope]
+    ? { label: SCOPE_LABEL[it.scope], style: 'notable' }
+    : { label: LEVEL_LABEL[it.level] ?? it.level, style: it.level }
 
 const fmtDay = iso => new Date(iso + 'T12:00:00Z')
   .toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' })

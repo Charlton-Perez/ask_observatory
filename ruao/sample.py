@@ -10,7 +10,7 @@ invented. Never show them to users as a real forecast.
 import math
 from datetime import datetime, timedelta, timezone
 
-from .forecast import P_GUST, P_PMSL, P_RAIN, P_SUN, P_TMAX, P_TMIN, PERCENTILES
+from .forecast import P_GUST, P_PMSL, P_RAIN, P_RAIN48, P_SUN, P_TMAX, P_TMIN, PERCENTILES
 
 # Standard-normal quantiles for the percentile levels.
 Z = {5: -1.645, 10: -1.282, 15: -1.036, 20: -0.842, 25: -0.674, 30: -0.524, 40: -0.253, 50: 0.0,
@@ -61,11 +61,13 @@ def synthetic_blended(run=None, temp_fn=None, rain_fn=None, days=7, spread=1.5, 
     tmin = [[block(t, 12, min) + spread * Z[p] + 273.15 for p in PERCENTILES] for t in t3]
 
     t1 = [run + timedelta(hours=i) for i in range(1, (days + 1) * 24) if run + timedelta(hours=i) <= end]
-    rain_rows = []
-    for t in t1:
-        median_mm = sum(rain_fn(t - timedelta(minutes=m + 7.5)) for m in range(0, 24 * 60, 15)) / 4
-        rain_rows.append([median_mm * (0 if p <= 10 else (p - 10) / 40 if p <= 50 else 1 + 1.5 * (p - 50) / 45)
-                          / 1000 for p in PERCENTILES])
+
+    def rain_pcts(hours, t):
+        median_mm = sum(rain_fn(t - timedelta(minutes=m + 7.5)) for m in range(0, hours * 60, 15)) / 4
+        return [median_mm * (0 if p <= 10 else (p - 10) / 40 if p <= 50 else 1 + 1.5 * (p - 50) / 45) / 1000
+                for p in PERCENTILES]
+
+    rain_rows = [rain_pcts(24, t) for t in t1]
 
     coverages = [_coverage(P_TMAX, t3, tmax, 12, "K"), _coverage(P_TMIN, t3, tmin, 12, "K"),
                  _coverage(P_RAIN, t1, rain_rows, 24, "m")]
@@ -78,7 +80,8 @@ def synthetic_blended(run=None, temp_fn=None, rain_fn=None, days=7, spread=1.5, 
         gust = [[gust_fn(t - timedelta(days=1)) + 2.0 * Z[p] for p in PERCENTILES] for t in t24]
         pmsl = [[(pmsl_fn(t) + 3.0 * Z[p]) * 100 for p in PERCENTILES] for t in t1]
         coverages += [_coverage(P_SUN, t24, sun, 24, "s"), _coverage(P_GUST, t24, gust, 24, "m s-1"),
-                      _coverage(P_PMSL, t1, pmsl, 0, "Pa")]
+                      _coverage(P_PMSL, t1, pmsl, 0, "Pa"),
+                      _coverage(P_RAIN48, t1, [rain_pcts(48, t) for t in t1], 48, "m")]
     if layout == "percentile-major":
         for c in coverages:
             r = next(iter(c["ranges"].values()))

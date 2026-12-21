@@ -35,11 +35,21 @@ RECORD_KINDS = [
     ("ggx_ms_hi", "ggx_ms", "hi"),  # strongest 3-s gust (m/s, from 2007)
     ("Pmsl_hi", "Pmsl", "hi"),      # highest 09 UTC sea-level pressure
     ("Pmsl_lo", "Pmsl", "lo"),
+    ("RR2_hi", "RR2", "hi"),        # wettest two days, RR[D] + RR[D+1] (09 UTC D → 09 UTC D+2)
 ]
 RECORD_FIELDS = list(dict.fromkeys(f for _, f, _ in RECORD_KINDS))
 TOP_N = 3
 CLIM_HALF_WINDOW = 7  # days either side of a calendar date for the climatology
 CLIM_FIELDS = ("Tx", "Tn", "RR")
+
+# Percentiles of the climatology around each date, for "unusual for the time of year".
+PCT_HALF_WINDOW = 2   # ±2 days: a 5-day window
+PCT_FIELDS = ("Tx", "Tn", "RR", "RR2")
+PCT_LEVELS = (0.5, 1, 2, 5, 10, 25, 50, 75, 90, 95, 98, 99, 99.5)
+
+# Days that get their own date records ("the warmest Christmas Day on record").
+NAMED_DAYS = {"12-25": "Christmas Day", "12-26": "Boxing Day", "01-01": "New Year's Day"}
+NAMED_FIELDS = ("Tx", "Tn", "RR")
 
 
 def wmo_period(today):
@@ -274,8 +284,97 @@ def _month_to_date(aggregates, last_obs):
     }
 
 
+def _with_two_day_rain(rows):
+    """Copies of rows with RR2 = RR[D] + RR[D+1] where both days are present."""
+    out = [dict(r) for r in rows]
+    for r, nxt in zip(out, out[1:] + [None]):
+        ok = (nxt is not None and r["RR"] is not None and nxt["RR"] is not None
+              and date.fromisoformat(nxt["date"]) - date.fromisoformat(r["date"]) == timedelta(days=1))
+        r["RR2"] = round(r["RR"] + nxt["RR"], 1) if ok else None
+    if out:
+        out[-1]["RR2"] = None
+    return out
+
+
+def _quantile(sorted_values, q):
+    k = (len(sorted_values) - 1) * q / 100
+    f = int(k)
+    c = min(f + 1, len(sorted_values) - 1)
+    return round(sorted_values[f] + (sorted_values[c] - sorted_values[f]) * (k - f), 1)
+
+
+def _window_percentiles(rows, start_year, end_year):
+    """{field: {MM-DD: {"n", "q": [values at PCT_LEVELS], "max": [value, date], "min": [value, date]}}}
+    over start_year..end_year, ±PCT_HALF_WINDOW days around each date (latest
+    date wins a tie for the maximum, earliest for the minimum)."""
+    keys = [(date(2000, 1, 1) + timedelta(days=i)).strftime("%m-%d") for i in range(366)]
+    pos = {k: i for i, k in enumerate(keys)}
+    by_day = {f: [[] for _ in keys] for f in PCT_FIELDS}
+    for r in rows:
+        if not start_year <= int(r["date"][:4]) <= end_year:
+            continue
+        i = pos[r["date"][5:]]
+        for f in PCT_FIELDS:
+            if r[f] is not None:
+                by_day[f][i].append((r[f], r["date"]))
+    out = {}
+    for f in PCT_FIELDS:
+        table = {}
+        for i, k in enumerate(keys):
+            vals = []
+            for off in range(-PCT_HALF_WINDOW, PCT_HALF_WINDOW + 1):
+                vals.extend(by_day[f][(i + off) % 366])
+            if not vals:
+                continue
+            vals.sort(key=lambda e: (e[0], e[1]))
+            only = [v for v, _ in vals]
+            hi = max(vals, key=lambda e: (e[0], e[1]))
+            lo = min(vals, key=lambda e: (e[0], e[1]))
+            table[k] = {"n": len(vals), "q": [_quantile(only, q) for q in PCT_LEVELS],
+                        "max": list(hi), "min": list(lo)}
+        out[f] = table
+    return out
+
+
+def _named_days(rows):
+    """Every year's value on each named day, for ranking: {MM-DD: {field: [entries, highest first]}}."""
+    out = {}
+    for md in NAMED_DAYS:
+        out[md] = {}
+        for f in NAMED_FIELDS:
+            vals = [{"date": r["date"], "value": r[f]} for r in rows if r["date"][5:] == md and r[f] is not None]
+            out[md][f] = sorted(vals, key=lambda e: (-e["value"], e["date"]))
+    return out
+
+
+def _frost_dates(rows, current_year):
+    """Last air frost (Tn < 0) of each spring (Jan–Jun) and first of each autumn (Jul–Dec).
+
+    Only years with at most 10 missing Tn values in the half-year are used. A
+    year without a frost in the half-year is listed with date None.
+    """
+    halves = {}
+    for r in rows:
+        y, m = int(r["date"][:4]), int(r["date"][5:7])
+        h = halves.setdefault((y, "spring" if m <= 6 else "autumn"), {"n": 0, "frosts": []})
+        if r["Tn"] is not None:
+            h["n"] += 1
+            if r["Tn"] < 0:
+                h["frosts"].append(r["date"])
+    out = {"last_spring": [], "first_autumn": [], "current": {}}
+    for (y, half), h in sorted(halves.items()):
+        frost = (max(h["frosts"]) if half == "spring" else min(h["frosts"])) if h["frosts"] else None
+        if y == current_year:
+            out["current"][half] = frost
+            continue
+        if h["n"] >= (181 if half == "spring" else 184) - 10:
+            out["last_spring" if half == "spring" else "first_autumn"].append({"year": y, "date": frost})
+    return out
+
+
 def build_records(rows, today=None):
     today = today or date.today()
+    rows = _with_two_day_rain(rows)
     start, end, label = wmo_period(today)
     last = {f: _last_date(rows, f) for f in RECORD_FIELDS}
     aggregates = _month_aggregates(rows)
@@ -291,4 +390,13 @@ def build_records(rows, today=None):
         "climatology": _calendar_climatology(rows, start, end),
         "year_so_far": _year_so_far(rows, last["Tx"]),
         "season_so_far": _season_so_far(rows, last["Tx"]),
+        "percentiles": {
+            "half_window": PCT_HALF_WINDOW,
+            "levels": list(PCT_LEVELS),
+            "full": {"label": f"since {rows[0]['date'][:4]}",
+                     **_window_percentiles(rows, int(rows[0]["date"][:4]), int(last["Tx"][:4]) - 1)},
+            "normal": {"label": f"in {label}", **_window_percentiles(rows, start, end)},
+        },
+        "named_days": {"names": NAMED_DAYS, **_named_days(rows)},
+        "frost": _frost_dates(rows, int(last["Tn"][:4])),
     }
