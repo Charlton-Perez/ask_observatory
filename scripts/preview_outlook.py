@@ -26,15 +26,19 @@ RECORDS_PATH = Path(__file__).resolve().parent.parent / "data" / "records.json"
 
 
 def sample_products(now):
-    """Mild spell peaking ~16 °C two days ahead, then a sharp frost: exercises several templates."""
+    """Mild spell peaking two days ahead, a wet day, then a sharp frost: exercises several templates."""
     peak = now + timedelta(days=2)
+    wet = (now + timedelta(days=3)).replace(hour=12)
 
     def temp(dt):
         hours = (dt - peak).total_seconds() / 3600
         base = 8 + 8 * math.exp(-(hours / 30) ** 2) - 10 * math.exp(-((hours - 96) / 20) ** 2)
         return base + 3 * math.sin((dt.hour - 9) / 24 * 2 * math.pi)
 
-    return synthetic_products(now, temp_fn=temp)
+    def rain(dt):
+        return 2.5 if abs((dt - wet).total_seconds()) < 4 * 3600 else 0.0  # ~20 mm in 8 h
+
+    return synthetic_products(now, temp_fn=temp, rain_fn=rain)
 
 
 def main():

@@ -17,10 +17,21 @@ v2 lives on the `v2` branch. Vercel deploys it as a preview alongside the live `
 
 1. Fetches the Met Office Global Spot forecast (hourly, three-hourly and daily) for the observatory.
 2. Maps it onto **observatory days**. Tx and RR run 09→09 UTC from the date; Tn runs 09 UTC the previous day → 09 UTC (`ruao/forecast.py`, `WINDOWS`).
-3. Compares each day with all-time, monthly and calendar-day records and the year/winter so far (`data/records.json`).
+3. Compares the forecast with the records in `data/records.json`:
+   - **Daily records:** each day against the all-time and monthly records ("warmest December day on record", "coldest December night", "wettest December day"). Calendar-date records ("warmest 23 December") are deliberately not used.
+   - **Year and season so far:** warmest/coldest day and night, and wettest day, of the calendar year (from February) and of the meteorological season (from 3 weeks in). A "so far" claim must also beat any earlier forecast day.
+   - **Month totals, observed plus forecast:**
+     - Wettest month: rain observed this month plus forecast rain, giving the day the record would be passed. The 2–3 day observation lag means this is a conservative figure.
+     - Warmest/coldest month by mean temperature: observed days plus forecast days, with 1991–2020 averages for the rest. Only used once at least 60% of the month is known.
 4. Returns templated sentences (`ruao/outlook.py`). No LLM is involved, so every number comes from the forecast or the record.
 
-Levels: **likely** means the central forecast equals or beats the record. **Outside chance** means only the edge of the forecast range reaches it. **Near** means within 1 °C, or top 3 for the date. Rainfall is never called "likely".
+Levels:
+
+- **Likely:** the central forecast equals or beats the record.
+- **Outside chance:** only the edge of the forecast range reaches it.
+- **Near:** within 1 °C of a monthly daily record or in that month's top 3; within 0.3 °C of a monthly mean record; or a month's rain projected to reach at least 90% of its record.
+- Single-day rainfall is never "likely". A wettest-month projection is "likely" only if half the forecast rain would still be enough.
+- Records are listed first, then year/season-so-far items.
 
 ### Met Office terms (Weather DataHub T&Cs, 15 Aug 2024)
 

@@ -3,6 +3,11 @@ import ReactMarkdown from 'react-markdown'
 import styles from './Outlook.module.css'
 
 const LEVEL_LABEL = { likely: 'Record likely', possible: 'Outside chance', near: 'Near record' }
+const SCOPE_LABEL = { year: 'Year so far', season: 'Season so far' }
+
+const badge = it => SCOPE_LABEL[it.scope]
+  ? { label: SCOPE_LABEL[it.scope], style: 'notable' }
+  : { label: LEVEL_LABEL[it.level] ?? it.level, style: it.level }
 
 const fmtDay = iso => new Date(iso + 'T12:00:00Z')
   .toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' })
@@ -18,16 +23,16 @@ const fmtIssued = iso => {
 const temp = v => (v == null ? '–' : `${v.toFixed(1)}°`)
 const range = x => (x?.low != null && x?.high != null ? `${temp(x.low)} to ${temp(x.high)}` : null)
 
-function DayTable({ days }) {
+function DayTable({ days, period }) {
   return (
     <table className={styles.table}>
       <thead>
         <tr>
           <th>Day</th>
           <th>Forecast max</th>
-          <th>Record max for date</th>
+          <th>Average max</th>
           <th>Forecast min</th>
-          <th>Record min for date</th>
+          <th>Average min</th>
           <th>Rain</th>
         </tr>
       </thead>
@@ -39,12 +44,12 @@ function DayTable({ days }) {
               {temp(d.Tx?.central)}
               {range(d.Tx) && <span className={styles.range}>{range(d.Tx)}</span>}
             </td>
-            <td>{d.record_Tx_hi ? `${temp(d.record_Tx_hi.value)} (${d.record_Tx_hi.date.slice(0, 4)})` : '–'}</td>
+            <td title={`${period} average`}>{temp(d.clim?.Tx)}</td>
             <td>
               {temp(d.Tn?.central)}
               {range(d.Tn) && <span className={styles.range}>{range(d.Tn)}</span>}
             </td>
-            <td>{d.record_Tn_lo ? `${temp(d.record_Tn_lo.value)} (${d.record_Tn_lo.date.slice(0, 4)})` : '–'}</td>
+            <td title={`${period} average`}>{temp(d.clim?.Tn)}</td>
             <td>{d.RR ? `${d.RR.central.toFixed(1)} mm` : d.pop != null ? `${d.pop}%` : '–'}</td>
           </tr>
         ))}
@@ -83,7 +88,7 @@ export default function Outlook({ outlook, loading, compact }) {
             <ul className={styles.items}>
               {outlook.items.map((it, i) => (
                 <li key={i} className={styles.item}>
-                  <span className={`${styles.level} ${styles[it.level]}`}>{LEVEL_LABEL[it.level] ?? it.level}</span>
+                  <span className={`${styles.level} ${styles[badge(it).style]}`}>{badge(it).label}</span>
                   <div className={styles.itemText}><ReactMarkdown>{it.text}</ReactMarkdown></div>
                 </li>
               ))}
@@ -93,10 +98,11 @@ export default function Outlook({ outlook, loading, compact }) {
 
           {outlook.days?.length > 0 && (
             <details className={styles.details}>
-              <summary>Day by day: forecast against the records for each date</summary>
-              <DayTable days={outlook.days} />
+              <summary>Day by day: forecast against the average</summary>
+              <DayTable days={outlook.days} period={outlook.normals_period ?? '1991–2020'} />
               <p className={styles.note}>
                 Observatory days run 09–09 UTC. Ranges are the Met Office forecast uncertainty bounds.
+                Averages are for {outlook.normals_period ?? '1991–2020'}, for the time of year.
               </p>
             </details>
           )}

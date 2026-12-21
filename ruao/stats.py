@@ -5,10 +5,12 @@ the browser with buildContext() (overview + WMO normals + all-time extremes),
 so the chat model sees the same inputs without the ~4 s client-side cost.
 
 build_records() produces the tables the forecast outlook compares against:
-calendar-day, monthly and all-time records, a 1991-2020 calendar-day
-climatology, and "so far this year / season" state.
+monthly and all-time daily records, monthly rainfall-total and mean-temperature
+records, the current month's observed totals, a 1991-2020 calendar-day
+climatology, and the year-so-far extremes.
 """
 
+import calendar
 from datetime import date, timedelta
 
 from .data import FIELDS
@@ -165,36 +167,87 @@ def _last_date(rows, field):
     return None
 
 
-def _so_far_state(rows, as_of):
-    """Year-to-date and cold-season (from 1 July) context as of the last Tx date."""
+def _year_so_far(rows, as_of):
+    """Extremes of each record kind in the calendar year of the latest observation."""
     year = as_of[:4]
-    y, m = int(as_of[:4]), int(as_of[5:7])
-    season_start = f"{y if m >= 7 else y - 1}-07-01"
+    year_rows = [r for r in rows if r["date"][:4] == year]
+    out = {"year": int(year)}
+    for kind, field, direction in RECORD_KINDS:
+        vals = [{"date": r["date"], "value": r[field]} for r in year_rows if r[field] is not None]
+        out[kind] = _ranked(vals, direction, 1)[0] if vals else None
+    return out
 
-    year_rows = [r for r in rows if r["date"][:4] == year and r["date"] <= as_of]
-    season_rows = [r for r in rows if season_start <= r["date"] <= as_of]
 
-    def extreme(rs, f, d):
-        vals = [{"date": r["date"], "value": r[f]} for r in rs if r[f] is not None]
-        return _ranked(vals, d, 1)[0] if vals else None
+def season_of(iso):
+    """Meteorological season containing a date: (name, start date, label), e.g.
+    ("winter", "2026-12-01", "winter 2026/27")."""
+    y, m = int(iso[:4]), int(iso[5:7])
+    if m in (12, 1, 2):
+        start_year = y if m == 12 else y - 1
+        return "winter", f"{start_year}-12-01", f"winter {start_year}/{str(start_year + 1)[-2:]}"
+    name, start_month = {3: ("spring", 3), 4: ("spring", 3), 5: ("spring", 3),
+                         6: ("summer", 6), 7: ("summer", 6), 8: ("summer", 6),
+                         9: ("autumn", 9), 10: ("autumn", 9), 11: ("autumn", 9)}[m]
+    return name, f"{y}-{start_month:02d}-01", f"{name} {y}"
 
-    def first(rs, test):
-        for r in rs:
-            if test(r):
-                return r["date"]
+
+def _season_so_far(rows, as_of):
+    name, start, label = season_of(as_of)
+    season_rows = [r for r in rows if r["date"] >= start]
+    out = {"season": name, "start": start, "label": label}
+    for kind, field, direction in RECORD_KINDS:
+        vals = [{"date": r["date"], "value": r[field]} for r in season_rows if r[field] is not None]
+        out[kind] = _ranked(vals, direction, 1)[0] if vals else None
+    return out
+
+
+def _month_aggregates(rows):
+    """{ "YYYY-MM": {"RR_sum", "RR_n", "Tm_sum", "Tm_n"} } — Tm is the daily mean (Tx+Tn)/2."""
+    out = {}
+    for r in rows:
+        a = out.setdefault(r["date"][:7], {"RR_sum": 0.0, "RR_n": 0, "Tm_sum": 0.0, "Tm_n": 0,
+                                           "RR_to": None, "Tm_to": None})
+        if r["RR"] is not None:
+            a["RR_sum"] += r["RR"]
+            a["RR_n"] += 1
+            a["RR_to"] = r["date"]
+        if r["Tx"] is not None and r["Tn"] is not None:
+            a["Tm_sum"] += (r["Tx"] + r["Tn"]) / 2
+            a["Tm_n"] += 1
+            a["Tm_to"] = r["date"]
+    return out
+
+
+def _monthly_total_records(aggregates):
+    """Per calendar month: wettest months (complete rainfall) and warmest/coldest by mean temperature.
+
+    A month counts for rainfall only if every day has a reading (a missing day
+    could hide rain), and for mean temperature if at most 2 days are missing.
+    """
+    by_month = {f"{m:02d}": {"RR": [], "Tm": []} for m in range(1, 13)}
+    for ym, a in aggregates.items():
+        y, m = int(ym[:4]), int(ym[5:7])
+        days = calendar.monthrange(y, m)[1]
+        if a["RR_n"] == days:
+            by_month[ym[5:]]["RR"].append({"date": ym, "value": round(a["RR_sum"], 1)})
+        if a["Tm_n"] >= days - 2:
+            by_month[ym[5:]]["Tm"].append({"date": ym, "value": round(a["Tm_sum"] / a["Tm_n"], 2)})
+    return {m: {"RR_total_hi": _ranked(v["RR"], "hi"),
+                "Tmean_hi": _ranked(v["Tm"], "hi"),
+                "Tmean_lo": _ranked(v["Tm"], "lo"),
+                "n_years": {"RR": len(v["RR"]), "Tm": len(v["Tm"])}}
+            for m, v in by_month.items()}
+
+
+def _month_to_date(aggregates, last_obs):
+    ym = last_obs[:7]
+    a = aggregates.get(ym)
+    if not a:
         return None
-
     return {
-        "as_of": as_of,
-        "year": int(year),
-        "year_max_Tx": extreme(year_rows, "Tx", "hi"),
-        "year_max_Tn": extreme(year_rows, "Tn", "hi"),
-        "first_Tx_25": first(year_rows, lambda r: r["Tx"] is not None and r["Tx"] >= 25),
-        "first_Tx_30": first(year_rows, lambda r: r["Tx"] is not None and r["Tx"] >= 30),
-        "season_start": season_start,
-        "season_min_Tn": extreme(season_rows, "Tn", "lo"),
-        "season_min_Tx": extreme(season_rows, "Tx", "lo"),
-        "first_air_frost": first(season_rows, lambda r: r["Tn"] is not None and r["Tn"] < 0),
+        "month": ym,
+        "RR": {"sum": round(a["RR_sum"], 1), "days": a["RR_n"], "to": a["RR_to"]},
+        "Tmean": {"sum": round(a["Tm_sum"], 2), "days": a["Tm_n"], "to": a["Tm_to"]},
     }
 
 
@@ -202,13 +255,16 @@ def build_records(rows, today=None):
     today = today or date.today()
     start, end, label = wmo_period(today)
     last = {f: _last_date(rows, f) for f in ("Tx", "Tn", "RR")}
+    aggregates = _month_aggregates(rows)
     return {
         "first_date": rows[0]["date"],
         "last_obs": last,
         "normals_period": label,
         "all_time": _record_tables(rows, lambda d: "all")["all"],
         "monthly": _record_tables(rows, lambda d: d[5:7]),
-        "calendar": _record_tables(rows, lambda d: d[5:]),
+        "monthly_totals": _monthly_total_records(aggregates),
+        "month_to_date": _month_to_date(aggregates, max(v for v in last.values() if v)),
         "climatology": _calendar_climatology(rows, start, end),
-        "so_far": _so_far_state(rows, last["Tx"]),
+        "year_so_far": _year_so_far(rows, last["Tx"]),
+        "season_so_far": _season_so_far(rows, last["Tx"]),
     }

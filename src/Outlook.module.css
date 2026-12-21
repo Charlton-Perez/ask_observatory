@@ -92,6 +92,7 @@
 .likely   { background: #d61926; color: #fff; }
 .possible { background: #fdeceb; color: #8e0915; border: 1px solid #f0c8c5; }
 .near     { background: #f3efe9; color: #5a4a45; border: 1px solid #ddd3c8; }
+.notable  { background: #fff; color: #5a4a45; border: 1px solid #ddd3c8; }
 
 .summary {
   font-size: 0.88rem;
