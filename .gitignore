@@ -10,3 +10,4 @@ public/dev/
 metoffice_raw/
 # Original extract file — public/ruao_data.csv is now the live source
 ruao_data_extract.csv
+.env*

@@ -50,7 +50,12 @@ function DayTable({ days, period }) {
               {range(d.Tn) && <span className={styles.range}>{range(d.Tn)}</span>}
             </td>
             <td title={`${period} average`}>{temp(d.clim?.Tn)}</td>
-            <td>{d.RR ? `${d.RR.central.toFixed(1)} mm` : d.pop != null ? `${d.pop}%` : '–'}</td>
+            <td>
+              {d.RR ? `${d.RR.central.toFixed(1)} mm` : '–'}
+              {d.RR?.high != null && d.RR.high > 0 && (
+                <span className={styles.range}>{`${d.RR.low.toFixed(1)} to ${d.RR.high.toFixed(1)} mm`}</span>
+              )}
+            </td>
           </tr>
         ))}
       </tbody>
@@ -101,8 +106,9 @@ export default function Outlook({ outlook, loading, compact }) {
               <summary>Day by day: forecast against the average</summary>
               <DayTable days={outlook.days} period={outlook.normals_period ?? '1991–2020'} />
               <p className={styles.note}>
-                Observatory days run 09–09 UTC. Ranges are the Met Office forecast uncertainty bounds.
-                Averages are for {outlook.normals_period ?? '1991–2020'}, for the time of year.
+                Observatory days run 09–09 UTC. Forecast values are the median of the Met Office blended
+                probabilistic forecast; ranges are its 10th to 90th percentiles. Averages are for{' '}
+                {outlook.normals_period ?? '1991–2020'}, for the time of year.
               </p>
             </details>
           )}
@@ -111,7 +117,7 @@ export default function Outlook({ outlook, loading, compact }) {
             <strong>{outlook.attribution}</strong>{' '}
             {outlook.disclaimer}
             <span className={styles.meta}>
-              {outlook.forecast_issued && <> Forecast run {fmtIssued(outlook.forecast_issued)}.</>}
+              {outlook.forecast_issued && <> Forecast from {fmtIssued(outlook.forecast_issued)}.</>}
               {outlook.observations_to && <> Observatory record to {fmtDay(outlook.observations_to)}.</>}
             </span>
           </footer>

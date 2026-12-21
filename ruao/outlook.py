@@ -14,19 +14,30 @@ Three families of finding:
   month mean temp    observed days + forecast days + 1991-2020 averages for the
                      remaining days, against the warmest / coldest month
 
-Levels (mirrored for "lo" records):
-  likely    the central forecast equals or beats the record
-  possible  only the edge of the forecast range reaches it
-  near      within NEAR_MARGIN of a monthly record, or in that month's top 3
-Single-day rainfall is never "likely": point rainfall forecasts are too uncertain.
+Daily findings use the chance of beating the record, read off the forecast
+percentiles (ruao.forecast.chance) and quoted rounded to the nearest 10%:
+  likely    chance ≥ 50%
+  possible  chance 10–50%
+  near      chance < 10%, but the median is within NEAR_MARGIN of a monthly
+            record or would rank in that month's top 3
+Year / season "so far" items need a chance of at least 50%.
+Month totals compare the median and the 90th (or 10th) percentile of the
+forecast with the record; summed percentiles are not a percentile of the sum,
+so no chance is quoted for them.
+
+Daily items and the day table cover the next DISPLAY_DAYS days; month totals
+use every forecast day available in the month.
 """
 
 import calendar
 from datetime import date, datetime, timedelta, timezone
 
-from .forecast import WINDOWS
+from .forecast import WINDOWS, chance
 from .stats import MONTH_NAMES, season_of
 
+DISPLAY_DAYS = 7
+LIKELY_CHANCE = 0.5
+POSSIBLE_CHANCE = 0.1
 NEAR_MARGIN = {"Tx": 1.0, "Tn": 1.0}
 NEAR_MONTH_TEMP = 0.3            # °C from a monthly mean-temperature record
 NEAR_MONTH_RAIN_FRACTION = 0.9   # projected month total as a fraction of the record
@@ -106,37 +117,56 @@ def _window_end(day_iso, field):
 
 # ── Daily records ─────────────────────────────────────────────────────────────
 
+def chance_text(p):
+    """'around a 30% chance', 'less than a 5% chance', 'around an 80% chance'."""
+    if p < 0.05:
+        return "less than a 5% chance"
+    if p > 0.95:
+        return "more than a 95% chance"
+    pct = int(round(p * 10)) * 10
+    return f"around {'an' if pct == 80 else 'a'} {pct}% chance"
+
+
+def _beats(kind, value, threshold):
+    return value >= threshold if kind.endswith("hi") else value <= threshold
+
+
 def _daily_level(kind, fc, entries, scope):
+    """(level, chance) against a record table, or (None, chance)."""
     field, direction = kind[:2], kind[3:]
     c = fc.get("central")
     if c is None:
-        return None
+        return None, None
     record = entries[0]["value"]
-    beats = (lambda v: v >= record) if direction == "hi" else (lambda v: v <= record)
-    edge = fc.get("high") if direction == "hi" else fc.get("low")
-
-    if beats(c):
-        return "possible" if field == "RR" else "likely"
-    if edge is not None and beats(edge):
-        return "possible"
+    p = chance(fc, record, direction)
+    if p is None:  # no percentiles: fall back to the central value
+        p = 0.6 if _beats(kind, c, record) else 0.0
+    if p >= LIKELY_CHANCE:
+        return "likely", p
+    if p >= POSSIBLE_CHANCE:
+        return "possible", p
     if scope == "monthly":
         third = entries[2]["value"] if len(entries) >= 3 else None
-        in_top3 = third is not None and (c >= third if direction == "hi" else c <= third)
-        if field == "RR":
-            return "near" if in_top3 else None
+        in_top3 = third is not None and _beats(kind, c, third)
         gap = (record - c) if direction == "hi" else (c - record)
-        if gap <= NEAR_MARGIN[field] or in_top3:
-            return "near"
-    return None
+        if in_top3 or (field in NEAR_MARGIN and gap <= NEAR_MARGIN[field]):
+            return "near", p
+    return None, p
 
 
-def _year_level(kind, fc, entry):
+def _so_far_level(kind, fc, entry):
+    """'likely' if there's at least a 50% chance of beating the year / season extreme so far."""
     c = fc.get("central")
     if c is None:
-        return None
-    if (c > entry["value"]) if kind.endswith("hi") else (c < entry["value"]):
-        return "possible" if kind.startswith("RR") else "likely"
-    return None
+        return None, None
+    p = chance(fc, entry["value"], kind[3:])
+    if p is None:
+        p = 0.6 if _beats(kind, c, entry["value"]) and c != entry["value"] else 0.0
+    return ("likely" if p >= LIKELY_CHANCE else None), p
+
+
+def _within_display(iso, now):
+    return _d(iso) < now.date() + timedelta(days=DISPLAY_DAYS)
 
 
 def _daily_candidates(forecast, records, now):
@@ -144,11 +174,13 @@ def _daily_candidates(forecast, records, now):
     ysf = records.get("year_so_far") or {}
     ssf = records.get("season_so_far") or {}
     out = []
-    # Most extreme central value on earlier forecast days, per kind: a later day is
+    # Most extreme median on earlier forecast days, per kind: a later day is
     # only "the coldest so far" if it also beats the forecast days before it.
     earlier = {}
     for day in sorted(forecast["days"], key=lambda x: x["date"]):
         iso = day["date"]
+        if not _within_display(iso, now):
+            continue
         d = _d(iso)
         for kind in KIND_TEXT:
             field = kind[:2]
@@ -161,55 +193,58 @@ def _daily_candidates(forecast, records, now):
             if c is not None:
                 earlier[kind] = c if prior is None else (max(prior, c) if kind.endswith("hi") else min(prior, c))
             beats_prior = c is not None and (prior is None or ((c > prior) if kind.endswith("hi") else (c < prior)))
+
+            def add(scope, entries, level, p, **extra):
+                out.append({"type": "daily", "date": iso, "kind": kind, "field": field, "scope": scope,
+                            "level": level, "chance": p, "forecast": fc, "entries": entries, **extra})
+
             for scope, table in (("all_time", records["all_time"]), ("monthly", records["monthly"].get(iso[5:7]))):
                 if table and table.get(kind):
-                    level = _daily_level(kind, fc, table[kind], scope)
+                    level, p = _daily_level(kind, fc, table[kind], scope)
                     if level:
-                        out.append({"type": "daily", "date": iso, "kind": kind, "field": field, "scope": scope,
-                                    "level": level, "forecast": fc, "entries": table[kind]})
+                        add(scope, table[kind], level, p)
             if not beats_prior:
                 continue
             entry = ysf.get(kind)
             if entry and d.year == ysf.get("year") and d.timetuple().tm_yday >= MIN_YEAR_DAY:
-                level = _year_level(kind, fc, entry)
+                level, p = _so_far_level(kind, fc, entry)
                 if level:
-                    out.append({"type": "daily", "date": iso, "kind": kind, "field": field, "scope": "year",
-                                "level": level, "forecast": fc, "entries": [entry]})
+                    add("year", [entry], level, p)
             entry = ssf.get(kind)
             _, season_start, season_label = season_of(iso)
-            if (entry and season_start == ssf.get("start")
-                    and (d - _d(season_start)).days >= MIN_SEASON_DAYS):
-                level = _year_level(kind, fc, entry)
+            if entry and season_start == ssf.get("start") and (d - _d(season_start)).days >= MIN_SEASON_DAYS:
+                level, p = _so_far_level(kind, fc, entry)
                 if level:
-                    out.append({"type": "daily", "date": iso, "kind": kind, "field": field, "scope": "season",
-                                "level": level, "forecast": fc, "entries": [entry],
-                                "season_label": season_label})
+                    add("season", [entry], level, p, season_label=season_label)
     return out
 
 
 def _select_daily(candidates):
     """At most one statement per (day, kind) and one per record.
 
-    Records are handled strongest level first, then most important scope, so a
-    "likely" monthly record wins over an "outside chance" of an all-time one.
-    For each record, the most extreme day at the strongest level is kept and
-    other days at that level are listed in "also". Days not mentioned remain
-    available to other records (e.g. the year or season so far).
+    Actual records are handled before year / season "so far" items; within
+    each, strongest level first, then most important scope, so a "likely"
+    monthly record wins over an "outside chance" of an all-time one.
+    For each record, the day with the highest chance is kept and other days at
+    the same level are listed in "also". Days not mentioned remain available to
+    other records (e.g. the year or season so far).
     """
     covered, out = set(), []
     groups = {}
     for c in candidates:
         groups.setdefault((c["scope"], c["kind"]), []).append(c)
 
+    # Actual records before year / season "so far" items, whatever their level.
     def order(key):
-        return (-max(LEVEL_RANK[c["level"]] for c in groups[key]), -SCOPE_RANK[key[0]])
+        return (key[0] in ("year", "season"), -max(LEVEL_RANK[c["level"]] for c in groups[key]),
+                -SCOPE_RANK[key[0]])
 
     for (scope, kind) in sorted(groups, key=order):
         group = [c for c in groups[(scope, kind)] if (c["date"], kind) not in covered]
         if not group:
             continue
         sign = 1 if kind.endswith("hi") else -1
-        group.sort(key=lambda c: (-LEVEL_RANK[c["level"]], -sign * c["forecast"]["central"]))
+        group.sort(key=lambda c: (-LEVEL_RANK[c["level"]], -(c["chance"] or 0), -sign * c["forecast"]["central"]))
         best = dict(group[0])
         best["also"] = sorted(c["date"] for c in group[1:] if c["level"] == best["level"])
         for iso in [best["date"], *best["also"]]:
@@ -228,10 +263,9 @@ def daily_sentence(f):
     month = MONTH_NAMES[_d(f["date"]).month - 1]
     rng = ""
     if fc.get("low") is not None and fc.get("high") is not None:
-        rng = f" (range {fmt(fc['low'], field)} to {fmt(fc['high'], field)})"
-    rain = field == "RR"
-    rain_window = " in the 24 hours from 09 UTC" if rain else ""
-    rain_note = " Rainfall forecasts for a single point are uncertain." if rain else ""
+        rng = f" (likely range {fmt(fc['low'], field)} to {fmt(fc['high'], field)})"
+    rain_window = " in the 24 hours from 09 UTC" if field == "RR" else ""
+    odds = chance_text(f["chance"]) if f.get("chance") is not None else None
 
     if scope == "all_time":
         subject = all_time
@@ -243,32 +277,24 @@ def daily_sentence(f):
         subject = f"the {sup} {noun} of {_d(f['date']).year} so far"
 
     if scope in ("year", "season"):
-        text = (f"**{when}** could be {subject}: a forecast {quantity} of **{c}**{rain_window}, "
-                f"compared with {rec}.{rain_note}")
-    elif f["level"] == "likely":
-        verb = "equal" if fc["central"] == f["entries"][0]["value"] else "beat"
-        text = (f"**{when}** could be {subject}: the forecast {quantity} of **{c}**{rng} "
-                f"would {verb} the record of **{rec}**.")
-    elif f["level"] == "possible" and rain:
-        text = (f"**{when}** could be {subject}: about **{c}** is forecast{rain_window}, "
-                f"against the record of **{rec}**.{rain_note}")
-    elif f["level"] == "possible":
-        edge = "high" if kind.endswith("hi") else "low"
-        text = (f"There is an outside chance **{when}** could be {subject}. The forecast {quantity} is "
-                f"**{c}**, but the {'upper' if edge == 'high' else 'lower'} end of the forecast range "
-                f"({fmt(fc[edge], field)}) would reach the record of **{rec}**.")
+        text = (f"**{when}** could be {subject}: forecast {quantity} **{c}**{rain_window}{rng}, "
+                f"compared with {rec}.")
+    elif f["level"] in ("likely", "possible"):
+        lead = f"**{when}** could be {subject}" if f["level"] == "likely" else \
+               f"There is an outside chance **{when}** could be {subject}"
+        text = (f"{lead}: forecast {quantity} **{c}**{rain_window}{rng}, with {odds} of reaching "
+                f"the record of **{rec}**.")
     else:  # near, monthly only
         gap = abs(f["entries"][0]["value"] - fc["central"])
-        if not rain and gap <= NEAR_MARGIN[field]:
-            text = (f"**{when}**: the forecast {quantity} of **{c}** is close to the {month} record "
-                    f"of **{rec}**.")
+        if field in NEAR_MARGIN and gap <= NEAR_MARGIN[field]:
+            text = (f"**{when}**: the forecast {quantity} of **{c}**{rng} is close to the {month} record "
+                    f"of **{rec}** ({odds} of reaching it).")
         else:
             text = (f"**{when}**: the forecast {quantity} of **{c}**{rain_window} would rank among the "
-                    f"three {sup} {month} {noun}s on record (record **{rec}**).{rain_note}")
+                    f"three {sup} {month} {noun}s on record (record **{rec}**).")
 
     if f.get("also"):
-        verb = ("also do so" if scope in ("year", "season")
-                else "also beat it" if f["level"] == "likely" else "also reach it")
+        verb = "also do so" if scope in ("year", "season") else "also reach it"
         text += f" {_join([day_label(d) for d in f['also']])} could {verb}."
     return text
 
@@ -293,13 +319,14 @@ def _month_rain(ym, forecast, records, now):
     observed_to = mtd["RR"]["to"] if mtd.get("month") == ym else None
     last_rr = records.get("last_obs", {}).get("RR")
 
-    total, by_day, passed_on, forecast_sum = observed, [], None, 0.0
+    total, by_day, passed_on, forecast_sum, wet_sum = observed, [], None, 0.0, 0.0
     record = table[0]["value"]
     for day in forecast["days"]:
         iso = day["date"]
         if iso[:7] != ym or not day.get("RR") or (last_rr and iso <= last_rr) or _window_end(iso, "RR") <= now:
             continue
         forecast_sum += day["RR"]["central"]
+        wet_sum += day["RR"].get("high") if day["RR"].get("high") is not None else day["RR"]["central"]
         total += day["RR"]["central"]
         by_day.append(iso)
         if passed_on is None and total >= record:
@@ -307,11 +334,12 @@ def _month_rain(ym, forecast, records, now):
     if not by_day:
         return None
 
-    if observed >= record:
+    # Median daily totals summed ("central"); 90th percentiles summed ("wet end"),
+    # which overstates the wet end of the month total, so it only earns "possible".
+    if observed >= record or total >= record:
         level = "likely"
-    elif total >= record:
-        # Count it likely only if half the forecast rain would still be enough.
-        level = "likely" if observed + 0.5 * forecast_sum >= record else "possible"
+    elif observed + wet_sum >= record:
+        level = "possible"
     elif total >= NEAR_MONTH_RAIN_FRACTION * record:
         level = "near"
     else:
@@ -322,7 +350,8 @@ def _month_rain(ym, forecast, records, now):
     gap_days = (first_fc - gap_from).days if gap_from and gap_from < first_fc else 0
     return {"type": "month_rain", "date": by_day[0], "month": ym, "scope": "month_total", "level": level,
             "observed": round(observed, 1), "observed_to": observed_to, "forecast_sum": round(forecast_sum, 1),
-            "total": round(total, 1), "passed_on": passed_on, "forecast_to": by_day[-1],
+            "total": round(total, 1), "wet_total": round(observed + wet_sum, 1),
+            "passed_on": passed_on, "forecast_to": by_day[-1],
             "gap_days": gap_days, "entries": table}
 
 
@@ -404,10 +433,13 @@ def month_rain_sentence(f):
         pct = round(100 * f["total"] / f["entries"][0]["value"])
         return (f"{this} is heading towards the wettest {month} on record: {observed}, {forecast}, "
                 f"{pct}% of the record **{rec}**.{gap}")
+    if f["level"] == "possible":
+        return (f"There is an outside chance {this} becomes the wettest {month} on record: {observed}, "
+                f"{forecast}, short of the record of **{rec}**. If rain is at the wetter end of the forecast, "
+                f"the total would reach {fmt(f['wet_total'], 'RR')}.{gap}")
     by = f" by **{day_label(f['passed_on'])}**" if f["passed_on"] else ""
-    caveat = " This depends on the forecast rain, which is uncertain." if f["level"] == "possible" else ""
     return (f"{this} could become the wettest {month} on record{by}: {observed}, {forecast}, "
-            f"against the record of **{rec}**.{caveat}{gap}")
+            f"against the record of **{rec}**.{gap}")
 
 
 def month_temp_sentence(f):
@@ -461,7 +493,7 @@ def anomaly_summary(forecast, records, now=None):
         for day in forecast["days"]:
             fc = day.get(field)
             clim = records["climatology"].get(day["date"][5:], {}).get(field)
-            if fc and clim is not None and _window_end(day["date"], field) > now:
+            if fc and clim is not None and _window_end(day["date"], field) > now and _within_display(day["date"], now):
                 anomalies.append(fc["central"] - clim)
         if anomalies:
             parts.append((word, sum(anomalies) / len(anomalies), len(anomalies)))
@@ -493,23 +525,23 @@ def build_outlook(forecast, records, now=None):
     items = [{"date": f["date"], "level": f["level"], "scope": f["scope"], "type": f["type"],
               "text": sentence(f)} for f in findings[:MAX_ITEMS]]
 
-    future_days = [d for d in forecast["days"] if _window_end(d["date"], "Tx") > now]
-    n_days = len(future_days)
+    future_days = [d for d in forecast["days"]
+                   if _window_end(d["date"], "Tx") > now and _within_display(d["date"], now)]
     records_only = [f for f in findings if f["scope"] not in ("year", "season")]
-    likely = sum(1 for f in records_only if f["level"] == "likely")
-    possible = sum(1 for f in records_only if f["level"] == "possible")
-    near = sum(1 for f in findings if f["level"] == "near")
-    if likely:
-        headline = f"Records could fall in the next {n_days} days"
-    elif possible:
-        headline = f"An outside chance of a record in the next {n_days} days"
-    elif near:
-        headline = f"Close to records in the next {n_days} days"
+    if any(f["level"] == "likely" for f in records_only):
+        headline = "Records could fall in the days ahead"
+    elif any(f["level"] == "possible" for f in records_only):
+        headline = "An outside chance of a record in the days ahead"
+    elif any(f["level"] == "near" for f in findings):
+        headline = "Close to records in the days ahead"
     else:
-        headline = f"No records in sight for the next {n_days} days"
+        headline = f"No records in sight for the next {len(future_days)} days"
+
+    def brief(x):
+        return None if not x else {k: x.get(k) for k in ("central", "low", "high")}
 
     table = [{
-        "date": d["date"], "Tx": d.get("Tx"), "Tn": d.get("Tn"), "RR": d.get("RR"), "pop": d.get("pop"),
+        "date": d["date"], "Tx": brief(d.get("Tx")), "Tn": brief(d.get("Tn")), "RR": brief(d.get("RR")),
         "clim": records["climatology"].get(d["date"][5:]),
     } for d in future_days]
 

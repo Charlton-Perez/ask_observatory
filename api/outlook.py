@@ -1,16 +1,17 @@
 """GET /api/outlook?token=…  →  front-page "records to watch" outlook (JSON).
 
-Fetches the Met Office Global Spot forecast for the observatory, maps it onto
-observatory days and compares it with data/records.json (built by
-scripts/build_stats.py). The Met Office data is never stored: under the
+Fetches the Met Office Site-Specific Blended Probabilistic forecast (one request)
+for the observatory, maps it onto observatory days and compares it with
+data/records.json (built by scripts/build_stats.py). The Met Office data is never stored: under the
 Weather DataHub terms it may only reach users through this application, so the
 response is only given to invite-token holders.
 
 The CDN caches responses (keyed on the full URL, including the token) for
-CACHE_SECONDS, which keeps us to a handful of API calls a day, far inside
-the free plan's 360 calls/day.
+CACHE_SECONDS, and failures for ERROR_CACHE_SECONDS, so even a persistent
+error uses at most ~24 calls a day per CDN region, inside the free plan's 55.
 
-Env: METOFFICE_API_KEY, INVITE_TOKEN (and optionally OBSERVATORY_LAT / _LON).
+Env: METOFFICE_API_KEY (Blended Probabilistic key), INVITE_TOKEN
+(and optionally OBSERVATORY_LAT / _LON).
 """
 
 import json
@@ -24,11 +25,11 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ruao.forecast import fetch_all, observatory_days  # noqa: E402
+from ruao.forecast import fetch, observatory_days  # noqa: E402
 from ruao.outlook import ATTRIBUTION, DISCLAIMER, build_outlook  # noqa: E402
 
-CACHE_SECONDS = 3600
-ERROR_CACHE_SECONDS = 300
+CACHE_SECONDS = 3 * 3600
+ERROR_CACHE_SECONDS = 3600
 
 
 def make_outlook():
@@ -37,7 +38,7 @@ def make_outlook():
         return {"status": "unavailable", "reason": "not_configured"}, ERROR_CACHE_SECONDS
     records = json.loads((ROOT / "data" / "records.json").read_text())
     try:
-        forecast = observatory_days(fetch_all(key))
+        forecast = observatory_days(fetch(key))
     except Exception as e:  # network / API errors: show a quiet "unavailable" card
         print(f"Met Office fetch failed: {e!r}", file=sys.stderr)
         return {"status": "unavailable", "reason": "fetch_failed",

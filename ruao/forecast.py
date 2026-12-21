@@ -1,18 +1,22 @@
-"""Met Office Weather DataHub Global Spot forecasts, mapped onto observatory days.
+"""Met Office Site-Specific Blended Probabilistic Forecast, mapped onto observatory days.
 
-Observatory day conventions (checked against the record, e.g. the 37.6 °C of
-19 July 2022 is credited to the 19th):
-  Tx[D] = maximum over 09 UTC D  → 09 UTC D+1
+API (Weather DataHub, EDR / CoverageJSON):
+  {BASE}/collections/uk-spot-percentiles/instances/blended/position?coords=POINT(lon lat)
+The nearest forecast site to the observatory is 00371608 (≈30 m away, 62 m altitude).
+One request returns every parameter we need, as 15 percentiles (5th–95th) for
+up to ~15 days. Temperatures are in K, precipitation in m.
+
+Observatory day conventions (Tx and RR checked against the record, e.g. the
+37.6 °C of 19 July 2022 is credited to the 19th):
+  Tx[D] = maximum over 09 UTC D   → 09 UTC D+1
   RR[D] = rainfall over 09 UTC D  → 09 UTC D+1   ("24h from 09GMT")
-  Tn[D] = minimum over 09 UTC D-1 → 09 UTC D      (standard UK convention, assumed)
-These live in WINDOWS below so they can be changed in one place.
-
-Global Spot products (https://data.hub.api.metoffice.gov.uk/sitespecific/v0/point/...):
-  hourly        ~48 h of hourly values (maxScreenAirTemp / minScreenAirTemp /
-                totalPrecipAmount refer to the hour ending at "time")
-  three-hourly  ~7 days, values for the 3 h ending at "time"
-  daily         ~7 days of day maxima / night minima with upper/lower bounds
-Hourly data is preferred where available, filled out with three-hourly data.
+  Tn[D] = minimum over 09 UTC D-1 → 09 UTC D     (standard UK convention, assumed)
+Mapping from the forecast's 12-hour blocks and 24-hour totals:
+  Tx[D] = max of the 12 h maxima ending 21 UTC D and 09 UTC D+1
+  Tn[D] = min of the 12 h minima ending 21 UTC D-1 and 09 UTC D
+  RR[D] = 24 h total ending 09 UTC D+1
+Taking the max (min) of two blocks' percentiles slightly approximates the
+percentile of the whole day's maximum (minimum); usually one block dominates.
 
 Licence: Met Office Weather DataHub terms prohibit redistributing the data
 outside our application, so nothing here is written to the (public) repo.
@@ -24,164 +28,159 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-BASE_URL = "https://data.hub.api.metoffice.gov.uk/sitespecific/v0/point/"
+BASE_URL = "https://data.hub.api.metoffice.gov.uk/mo-blended-prob-forecast-feature-svc/2.0.0"
+COLLECTION = "uk-spot-percentiles"
+INSTANCE = "blended"
 
 # Reading University Atmospheric Observatory (Whiteknights campus).
 OBSERVATORY_LAT = float(os.environ.get("OBSERVATORY_LAT", "51.4414"))
 OBSERVATORY_LON = float(os.environ.get("OBSERVATORY_LON", "-0.9378"))
 
-# (offset of window start from 00 UTC on day D, in hours) → window is 24 h long.
+P_TMAX = "airTemperature1p5mMaximumPt12h"
+P_TMIN = "airTemperature1p5mMinimumPt12h"
+P_RAIN = "lweThicknessOfPrecipitationAmountSumPt24h"
+PARAMETERS = (P_TMAX, P_TMIN, P_RAIN)
+
+# Start of each observatory-day window relative to 00 UTC on day D, in hours
+# (each window is 24 h). Used to decide when a day's value is no longer a forecast.
 WINDOWS = {"Tx": 9, "RR": 9, "Tn": 9 - 24}
 
-# Which daily-product entry carries the night minimum for observatory Tn[D].
-# Global Spot "night" is assumed to be the night FOLLOWING the entry's date, so
-# Tn[D] (night D-1 → D) comes from the entry dated D-1. Verify against live data.
-TN_DAILY_ENTRY_OFFSET_DAYS = -1
+KELVIN = 273.15
+PERCENTILES = [5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 75, 80, 85, 90, 95]
 
 
 # ── Fetch ─────────────────────────────────────────────────────────────────────
 
-def fetch(timesteps, api_key, lat=OBSERVATORY_LAT, lon=OBSERVATORY_LON, timeout=20):
-    """Fetch one Global Spot product ("hourly" | "three-hourly" | "daily")."""
+def fetch(api_key, lat=OBSERVATORY_LAT, lon=OBSERVATORY_LON, timeout=30):
     query = urllib.parse.urlencode({
-        "latitude": lat, "longitude": lon,
-        "excludeParameterMetadata": "true", "includeLocationName": "true",
+        "coords": f"POINT({lon} {lat})",
+        "parameter-name": ",".join(PARAMETERS),
     })
     req = urllib.request.Request(
-        f"{BASE_URL}{timesteps}?{query}",
+        f"{BASE_URL}/collections/{COLLECTION}/instances/{INSTANCE}/position?{query}",
         headers={"apikey": api_key, "accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
 
 
-def fetch_all(api_key):
-    return {ts: fetch(ts, api_key) for ts in ("hourly", "three-hourly", "daily")}
-
-
 # ── Parse ─────────────────────────────────────────────────────────────────────
 
-def _parse_time(s):
-    # Met Office times look like "2026-12-21T10:00Z".
-    return datetime.strptime(s.replace("Z", ""), "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+def _monotonic(rows):
+    return all(all(a <= b + 1e-9 for a, b in zip(r, r[1:])) for r in rows)
 
 
-def _properties(product):
-    return product["features"][0]["properties"]
+def _unpack(coverage, name):
+    """{time: [value per percentile]} for one parameter.
 
-
-def _intervals(product, hours):
-    """[(start, end, Tmax, Tmin, precip)] for each time step of an hourly/3-hourly product."""
-    out = []
-    for step in _properties(product).get("timeSeries", []):
-        end = _parse_time(step["time"])
-        tmax = step.get("maxScreenAirTemp", step.get("screenTemperature"))
-        tmin = step.get("minScreenAirTemp", step.get("screenTemperature"))
-        out.append((end - timedelta(hours=hours), end, tmax, tmin, step.get("totalPrecipAmount")))
-    return out
-
-
-def _merge(hourly, three_hourly):
-    """Hourly intervals, plus three-hourly ones that don't overlap any hourly interval."""
-    merged = list(hourly)
-    if hourly:
-        h_start, h_end = min(i[0] for i in hourly), max(i[1] for i in hourly)
-        merged += [i for i in three_hourly if i[1] <= h_start or i[0] >= h_end]
-    else:
-        merged += three_hourly
-    return sorted(merged, key=lambda i: i[0])
-
-
-def _window_value(intervals, start, end, index, reducer):
-    """Reduce one field over intervals lying inside [start, end]; None unless fully covered."""
-    inside = [i for i in intervals if i[0] >= start and i[1] <= end]
-    covered = sum((i[1] - i[0]).total_seconds() for i in inside)
-    values = [i[index] for i in inside]
-    if covered < (end - start).total_seconds() or any(v is None for v in values):
-        return None
-    return reducer(values)
-
-
-def _daily_by_date(product):
-    out = {}
-    for step in _properties(product).get("timeSeries", []):
-        out[_parse_time(step["time"]).date().isoformat()] = step
-    return out
-
-
-def _round(v, dp=1):
-    return None if v is None else round(v, dp)
-
-
-def observatory_days(products):
-    """Map raw Global Spot products to observatory days.
-
-    Returns {"issued": iso str|None, "location": str|None, "days": [
-        {"date": "YYYY-MM-DD",
-         "Tx": {"central", "low", "high", "source"} | None,
-         "Tn": {...} | None,
-         "RR": {"central", "source"} | None,
-         "pop": % chance of precipitation (daytime) | None}
-    ]}
-    Only days whose 09-09 windows are fully covered get hourly/3-hourly values;
-    otherwise the daily product's day max / night min are used (source "daily").
+    The flattened values array has been observed in time-major order (all
+    percentiles for the first time, then the next), despite axisNames listing
+    percentiles first. Percentiles must increase, so pick whichever layout
+    gives monotonic rows, and refuse data that fits neither.
     """
-    hourly = _intervals(products["hourly"], 1) if products.get("hourly") else []
-    three = _intervals(products["three-hourly"], 3) if products.get("three-hourly") else []
-    intervals = _merge(hourly, three)
-    daily = _daily_by_date(products["daily"]) if products.get("daily") else {}
+    axes = coverage["domain"]["axes"]
+    times = axes["t"]["values"]
+    pcts = [float(p) for p in axes["percentiles"]["values"]]
+    values = coverage["ranges"][name]["values"]
+    n, p = len(times), len(pcts)
+    if len(values) != n * p:
+        raise ValueError(f"{name}: expected {n * p} values, got {len(values)}")
+    time_major = [[values[j * p + i] for i in range(p)] for j in range(n)]
+    if _monotonic(time_major):
+        rows = time_major
+    else:
+        pct_major = [[values[i * n + j] for i in range(p)] for j in range(n)]
+        if not _monotonic(pct_major):
+            raise ValueError(f"{name}: percentile values are not monotonic in either layout")
+        rows = pct_major
+    return pcts, dict(zip(times, rows))
 
-    candidate_dates = sorted({i[1].date() for i in intervals} | {datetime.fromisoformat(d).date() for d in daily})
+
+def _t(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _summary(pcts, values, dp=1):
+    def at(p):
+        return round(values[pcts.index(p)], dp) if p in pcts else None
+    return {"central": at(50.0), "low": at(10.0), "high": at(90.0),
+            "pcts": [round(v, 2) for v in values]}
+
+
+def observatory_days(response):
+    """Map a Blended percentile response onto observatory days.
+
+    Returns {"issued", "location", "percentiles": [5, 10, …, 95], "days": [
+        {"date": "YYYY-MM-DD",
+         "Tx" / "Tn" / "RR": {"central": p50, "low": p10, "high": p90, "pcts": [...]} | None}
+    ]}  — °C and mm. A day is included if any of its values is available.
+    """
+    coverages = {next(iter(c["ranges"])): c for c in response["coverages"]}
+    missing = [p for p in PARAMETERS if p not in coverages]
+    if missing:
+        raise ValueError(f"Blended response is missing {missing}")
+
+    pcts, tmax = _unpack(coverages[P_TMAX], P_TMAX)
+    _, tmin = _unpack(coverages[P_TMIN], P_TMIN)
+    _, rain = _unpack(coverages[P_RAIN], P_RAIN)
+    if pcts != [float(p) for p in PERCENTILES]:
+        raise ValueError(f"Unexpected percentile levels {pcts}")
+
+    times = [datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+             for t in coverages[P_TMAX]["domain"]["axes"]["t"]["values"]]
+    first, last = min(times).date(), max(times).date()
+
     days = []
-    for d in candidate_dates:
+    d = first - timedelta(days=1)
+    while d <= last:
         midnight = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
-        win = {k: (midnight + timedelta(hours=h), midnight + timedelta(hours=h + 24)) for k, h in WINDOWS.items()}
+        tx_keys = (_t(midnight + timedelta(hours=21)), _t(midnight + timedelta(hours=33)))
+        tn_keys = (_t(midnight - timedelta(hours=3)), _t(midnight + timedelta(hours=9)))
+        rr_key = _t(midnight + timedelta(hours=33))
 
-        tx = _window_value(intervals, *win["Tx"], 2, max)
-        tn = _window_value(intervals, *win["Tn"], 3, min)
-        rr = _window_value(intervals, *win["RR"], 4, sum)
+        tx = tn = rr = None
+        if all(k in tmax for k in tx_keys):
+            tx = _summary(pcts, [max(a, b) - KELVIN for a, b in zip(tmax[tx_keys[0]], tmax[tx_keys[1]])])
+        if all(k in tmin for k in tn_keys):
+            tn = _summary(pcts, [min(a, b) - KELVIN for a, b in zip(tmin[tn_keys[0]], tmin[tn_keys[1]])])
+        if rr_key in rain:
+            rr = _summary(pcts, [max(0.0, v) * 1000 for v in rain[rr_key]])
+        if tx or tn or rr:
+            days.append({"date": d.isoformat(), "Tx": tx, "Tn": tn, "RR": rr})
+        d += timedelta(days=1)
 
-        day_entry = daily.get(d.isoformat(), {})
-        night_entry = daily.get((d + timedelta(days=TN_DAILY_ENTRY_OFFSET_DAYS)).isoformat(), {})
-
-        tx_out = _with_bounds(tx, day_entry.get("dayMaxScreenTemperature"),
-                              day_entry.get("dayLowerBoundMaxTemp"), day_entry.get("dayUpperBoundMaxTemp"))
-        tn_out = _with_bounds(tn, night_entry.get("nightMinScreenTemperature"),
-                              night_entry.get("nightLowerBoundMinTemp"), night_entry.get("nightUpperBoundMinTemp"))
-        rr_out = {"central": _round(rr), "source": "timeseries"} if rr is not None else None
-
-        if tx_out or tn_out or rr_out:
-            days.append({
-                "date": d.isoformat(),
-                "Tx": tx_out, "Tn": tn_out, "RR": rr_out,
-                "pop": day_entry.get("dayProbabilityOfPrecipitation"),
-            })
-
-    props = _properties(products["daily"] if products.get("daily") else products["hourly"])
+    axes = coverages[P_TMAX]["domain"]["axes"]
     return {
-        "issued": props.get("modelRunDate"),
-        "location": (props.get("location") or {}).get("name"),
+        "issued": _t(min(times)),
+        "location": {"id": axes.get("locationId", {}).get("values", [None])[0],
+                     "lon": axes["x"]["values"][0], "lat": axes["y"]["values"][0],
+                     "altitude": (axes.get("z") or {}).get("values", [None])[0]},
+        "percentiles": pcts,
         "days": days,
     }
 
 
-def _with_bounds(series_value, daily_central, daily_low, daily_high):
-    """Central value from the time series when available, else the daily product.
+# ── Probabilities from percentiles ────────────────────────────────────────────
 
-    The daily product's spread (bound minus its own central value) is carried
-    over onto the time-series central value, so the range stays centred on the
-    09-09 window value.
+def chance(summary, threshold, direction):
+    """Probability (0–1) that the value is ≥ threshold ("hi") or ≤ threshold ("lo").
+
+    Linear interpolation of the percentile curve. Outside the 5th–95th
+    percentiles the answer is reported as 0.04 / 0.96 ("less than 5%",
+    "more than 95%") rather than extrapolated.
     """
-    if series_value is not None:
-        central, source = series_value, "timeseries"
-    elif daily_central is not None:
-        central, source = daily_central, "daily"
-    else:
+    values = summary.get("pcts")
+    if not values:
         return None
-    low = high = None
-    if daily_central is not None:
-        if daily_low is not None:
-            low = central - (daily_central - daily_low)
-        if daily_high is not None:
-            high = central + (daily_high - daily_central)
-    return {"central": _round(central), "low": _round(low), "high": _round(high), "source": source}
+    pcts = PERCENTILES
+    if threshold <= values[0]:
+        below = 0.04
+    elif threshold >= values[-1]:
+        below = 0.96
+    else:
+        below = None
+        for (p0, v0), (p1, v1) in zip(zip(pcts, values), zip(pcts[1:], values[1:])):
+            if v0 <= threshold <= v1:
+                below = (p0 if v1 == v0 else p0 + (p1 - p0) * (threshold - v0) / (v1 - v0)) / 100
+                break
+    return round(1 - below, 3) if direction == "hi" else round(below, 3)

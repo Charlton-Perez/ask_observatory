@@ -1,11 +1,12 @@
 """Run with:  python -m unittest discover tests"""
 
 import unittest
-from datetime import datetime, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 
 from ruao import forecast as fcmod
+from ruao.forecast import PERCENTILES, chance
 from ruao.outlook import build_outlook, evaluate, sentence
-from ruao.sample import synthetic_products
+from ruao.sample import Z, synthetic_blended
 
 RUN = datetime(2026, 12, 21, 6, tzinfo=timezone.utc)
 NOW = RUN
@@ -20,8 +21,7 @@ def rec(value, date):
 
 
 def clim_all(tx=8.0, tn=2.0):
-    from datetime import date as _date, timedelta as _td
-    return {(_date(2000, 1, 1) + _td(days=i)).strftime("%m-%d"): {"Tx": tx, "Tn": tn} for i in range(366)}
+    return {(_date(2000, 1, 1) + timedelta(days=i)).strftime("%m-%d"): {"Tx": tx, "Tn": tn} for i in range(366)}
 
 
 def make_records(**overrides):
@@ -59,82 +59,107 @@ def make_records(**overrides):
     return records
 
 
+def temp_summary(v, spread):
+    """Percentiles with the 10th–90th range = v ± spread (normal distribution)."""
+    sigma = spread / 1.282
+    pcts = [v + sigma * Z[p] for p in PERCENTILES]
+    return {"central": v, "low": v - spread, "high": v + spread, "pcts": pcts}
+
+
+def rain_summary(v):
+    pcts = [v * (0 if p <= 10 else (p - 10) / 40 if p <= 50 else 1 + 1.5 * (p - 50) / 45) for p in PERCENTILES]
+    return {"central": v, "low": pcts[1], "high": pcts[-2], "pcts": pcts}
+
+
 def day(date, tx=None, tn=None, rr=None, spread=2.0):
-    def t(v):
-        return None if v is None else {"central": v, "low": v - spread, "high": v + spread, "source": "timeseries"}
-    return {"date": date, "Tx": t(tx), "Tn": t(tn),
-            "RR": None if rr is None else {"central": rr, "source": "timeseries"}, "pop": None}
+    return {"date": date,
+            "Tx": None if tx is None else temp_summary(tx, spread),
+            "Tn": None if tn is None else temp_summary(tn, spread),
+            "RR": None if rr is None else rain_summary(rr)}
 
 
-class WindowMappingTests(unittest.TestCase):
-    def test_tx_window_excludes_hour_ending_0900(self):
-        # Spike only in the hour ending 09 UTC on the 23rd: belongs to Tx[22], not Tx[23].
-        def temp(dt):
-            return 20.0 if dt == utc(2026, 12, 23, 9) else 5.0
-        products = synthetic_products(RUN, temp_fn=temp, days=4)
-        days = {d["date"]: d for d in fcmod.observatory_days(products)["days"]}
-        self.assertEqual(days["2026-12-22"]["Tx"]["central"], 20.0)
-        self.assertEqual(days["2026-12-22"]["Tx"]["source"], "timeseries")
-        self.assertLess(days["2026-12-23"]["Tx"]["central"], 20.0)
+class BlendedParsingTests(unittest.TestCase):
+    def days(self, **kw):
+        return {d["date"]: d for d in fcmod.observatory_days(synthetic_blended(RUN, days=5, **kw))["days"]}
+
+    def test_units_converted(self):
+        d = self.days(temp_fn=lambda dt: 10.0, spread=1.0)["2026-12-22"]
+        self.assertAlmostEqual(d["Tx"]["central"], 10.0, places=1)
+        self.assertAlmostEqual(d["Tx"]["high"] - d["Tx"]["central"], 1.282, places=1)
+
+    def test_tx_window_is_0900_to_0900(self):
+        # Spike at 09 UTC on the 23rd ends the 21→09 block: belongs to Tx[22], not Tx[23].
+        days = self.days(temp_fn=lambda dt: 20.0 if dt == utc(2026, 12, 23, 9) else 5.0)
+        self.assertAlmostEqual(days["2026-12-22"]["Tx"]["central"], 20.0, places=1)
+        self.assertAlmostEqual(days["2026-12-23"]["Tx"]["central"], 5.0, places=1)
 
     def test_tn_window_is_previous_0900_to_0900(self):
-        # Cold instant at 03 UTC on the 23rd belongs to Tn[23].
-        def temp(dt):
-            return -5.0 if dt == utc(2026, 12, 23, 3) else 5.0
-        products = synthetic_products(RUN, temp_fn=temp, days=4)
-        days = {d["date"]: d for d in fcmod.observatory_days(products)["days"]}
-        self.assertEqual(days["2026-12-23"]["Tn"]["central"], -5.0)
-        self.assertEqual(days["2026-12-22"]["Tn"]["central"], 5.0)
+        days = self.days(temp_fn=lambda dt: -5.0 if dt == utc(2026, 12, 23, 3) else 5.0)
+        self.assertAlmostEqual(days["2026-12-23"]["Tn"]["central"], -5.0, places=1)
+        self.assertAlmostEqual(days["2026-12-22"]["Tn"]["central"], 5.0, places=1)
 
-    def test_rain_sums_0900_to_0900_using_three_hourly_beyond_hourly(self):
-        # 1 mm/h for all of the 25th (beyond the 48 h hourly product).
-        def rain(dt):
-            return 1.0 if utc(2026, 12, 25, 9) <= dt < utc(2026, 12, 26, 9) else 0.0
-        products = synthetic_products(RUN, rain_fn=rain, days=6)
-        days = {d["date"]: d for d in fcmod.observatory_days(products)["days"]}
+    def test_rain_is_24h_ending_0900_next_day(self):
+        days = self.days(rain_fn=lambda dt: 1.0 if utc(2026, 12, 25, 9) <= dt < utc(2026, 12, 26, 9) else 0.0)
         self.assertAlmostEqual(days["2026-12-25"]["RR"]["central"], 24.0, places=1)
         self.assertAlmostEqual(days["2026-12-24"]["RR"]["central"], 0.0, places=1)
 
-    def test_partial_first_day_falls_back_to_daily(self):
-        products = synthetic_products(RUN, days=4)
-        days = {d["date"]: d for d in fcmod.observatory_days(products)["days"]}
-        # Tx[21] window opens 09 UTC on the 21st, after the 06 UTC run: fully covered.
-        self.assertEqual(days["2026-12-21"]["Tx"]["source"], "timeseries")
-        # Tn[21] window (09 UTC on the 20th onwards) began before the run: daily fallback.
-        self.assertEqual(days["2026-12-21"]["Tn"]["source"], "daily")
+    def test_either_array_layout_gives_the_same_result(self):
+        a = fcmod.observatory_days(synthetic_blended(RUN, days=3))
+        b = fcmod.observatory_days(synthetic_blended(RUN, days=3, layout="percentile-major"))
+        self.assertEqual(a["days"], b["days"])
 
-    def test_bounds_carried_from_daily_product(self):
-        products = synthetic_products(RUN, days=4, spread=2.0)
-        tx = {d["date"]: d for d in fcmod.observatory_days(products)["days"]}["2026-12-22"]["Tx"]
-        self.assertAlmostEqual(tx["high"] - tx["central"], 2.0, places=1)
-        self.assertAlmostEqual(tx["central"] - tx["low"], 2.0, places=1)
+    def test_non_monotonic_percentiles_rejected(self):
+        resp = synthetic_blended(RUN, days=2)
+        values = next(iter(resp["coverages"][0]["ranges"].values()))["values"]
+        values[3], values[4] = values[4] + 5, values[3]
+        values[len(values) // 2] += 50
+        with self.assertRaises(ValueError):
+            fcmod.observatory_days(resp)
+
+    def test_location_reported(self):
+        out = fcmod.observatory_days(synthetic_blended(RUN, days=2))
+        self.assertEqual(out["location"]["id"], "00371608")
+
+
+class ChanceTests(unittest.TestCase):
+    def test_median_is_even_chance(self):
+        self.assertAlmostEqual(chance(temp_summary(10.0, 2.0), 10.0, "hi"), 0.5, places=2)
+
+    def test_tails_are_capped(self):
+        s = temp_summary(10.0, 1.0)
+        self.assertEqual(chance(s, 20.0, "hi"), 0.04)
+        self.assertEqual(chance(s, 0.0, "hi"), 0.96)
+        self.assertEqual(chance(s, 0.0, "lo"), 0.04)
 
 
 class EvaluateTests(unittest.TestCase):
-    def find(self, findings, kind=None, type_=None):
-        return next((f for f in findings
-                     if (kind is None or f.get("kind") == kind) and (type_ is None or f["type"] == type_)), None)
+    def find(self, findings, kind=None):
+        return next((f for f in findings if kind is None or f.get("kind") == kind), None)
 
-    def test_monthly_record_likely(self):
+    def test_monthly_record_likely_with_chance(self):
         f = self.find(evaluate({"days": [day("2026-12-23", tx=16.2)]}, make_records(), NOW), "Tx_hi")
         self.assertEqual((f["level"], f["scope"]), ("likely", "monthly"))
-        self.assertIn("warmest December day on record", sentence(f))
-        self.assertIn("15.8°C (2 December 1985)", sentence(f))
-        self.assertNotIn("23 December day", sentence(f))
+        text = sentence(f)
+        self.assertIn("warmest December day on record", text)
+        self.assertIn("around a 60% chance of reaching the record of **15.8°C (2 December 1985)**", text)
+        self.assertIn("likely range 14.2°C to 18.2°C", text)
+        self.assertNotIn("23 December day", text)
 
-    def test_equal_record_says_equal(self):
+    def test_even_chance_at_the_record(self):
         f = self.find(evaluate({"days": [day("2026-12-23", tx=15.8)]}, make_records(), NOW), "Tx_hi")
-        self.assertIn("would equal", sentence(f))
+        self.assertIn("around a 50% chance", sentence(f))
 
-    def test_possible_from_upper_bound(self):
+    def test_possible(self):
         f = self.find(evaluate({"days": [day("2026-12-23", tx=14.0)]}, make_records(), NOW), "Tx_hi")
         self.assertEqual(f["level"], "possible")
-        self.assertIn("outside chance", sentence(f))
+        self.assertIn("There is an outside chance", sentence(f))
+        self.assertIn("around a 10% chance", sentence(f))
 
     def test_near_monthly_record(self):
         f = self.find(evaluate({"days": [day("2026-12-23", tx=15.0, spread=0.5)]}, make_records(), NOW), "Tx_hi")
         self.assertEqual(f["level"], "near")
         self.assertIn("close to the December record", sentence(f))
+        self.assertIn("less than a 5% chance of reaching it", sentence(f))
 
     def test_ties_are_reported(self):
         recs = make_records()
@@ -153,27 +178,39 @@ class EvaluateTests(unittest.TestCase):
         monthly = [f for f in findings if f["scope"] == "monthly" and f["kind"] == "Tx_hi"]
         self.assertEqual(len(monthly), 1)
         self.assertEqual((monthly[0]["date"], monthly[0]["also"]), ("2026-12-23", ["2026-12-24"]))
-        self.assertIn("Thursday 24 December could also beat it", sentence(monthly[0]))
+        self.assertIn("Thursday 24 December could also reach it", sentence(monthly[0]))
 
-    def test_cold_night_monthly(self):
+    def test_likely_monthly_preferred_to_outside_chance_all_time(self):
         f = self.find(evaluate({"days": [day("2026-12-23", tn=-13.6)]}, make_records(), NOW), "Tn_lo")
         self.assertEqual((f["level"], f["scope"]), ("likely", "monthly"))
         self.assertIn("coldest December night on record", sentence(f))
 
-    def test_single_day_rain_capped_at_possible(self):
-        f = self.find(evaluate({"days": [day("2026-12-23", rr=45.0)]}, make_records(), NOW), "RR_hi")
+    def test_single_day_rain_uses_chance(self):
+        recs = make_records()
+        recs["all_time"]["RR_hi"] = [rec(120.0, "1992-09-22")]
+        f = self.find(evaluate({"days": [day("2026-12-23", rr=40.0)]}, recs, NOW), "RR_hi")
         self.assertEqual(f["level"], "possible")
-        self.assertIn("single point", sentence(f))
+        self.assertIn("wettest December day on record", sentence(f))
+        self.assertIn("in the 24 hours from 09 UTC", sentence(f))
+
+    def test_record_outranks_so_far(self):
+        # Wettest day of 2026 so far is likely, but an outside chance of a December record wins.
+        f = self.find(evaluate({"days": [day("2026-12-23", rr=30.0)]}, make_records(), NOW), "RR_hi")
+        self.assertEqual((f["scope"], f["level"]), ("monthly", "possible"))
+
+    def test_only_next_seven_days(self):
+        self.assertEqual(evaluate({"days": [day("2026-12-28", tx=17.0)]}, make_records(), NOW), [])
 
     def test_year_so_far_coldest_night_and_wettest_day(self):
         recs = make_records()
         recs["year_so_far"]["Tn_lo"] = rec(-4.0, "2026-02-01")
-        findings = evaluate({"days": [day("2026-12-23", tn=-5.0, rr=23.0, spread=0.5)]}, recs, NOW)
+        recs["monthly"]["12"]["RR_hi"] = [rec(90.0, "1954-12-08"), rec(85.0, "1989-12-20"), rec(80.0, "1919-12-01")]
+        findings = evaluate({"days": [day("2026-12-23", tn=-5.0, rr=30.0, spread=0.5)]}, recs, NOW)
         cold = self.find(findings, "Tn_lo")
         self.assertEqual(cold["scope"], "year")
         self.assertIn("coldest night of 2026 so far", sentence(cold))
         wet = self.find(findings, "RR_hi")
-        self.assertEqual((wet["scope"], wet["level"]), ("year", "possible"))
+        self.assertEqual(wet["scope"], "year")
         self.assertIn("wettest day of 2026 so far", sentence(wet))
 
     def season(self, **kinds):
@@ -217,10 +254,6 @@ class EvaluateTests(unittest.TestCase):
         f = self.find(evaluate({"days": [day("2026-12-23", tn=-5.0, spread=0.5)]}, recs, NOW), "Tn_lo")
         self.assertEqual(f["scope"], "year")
 
-    def test_likely_monthly_preferred_to_outside_chance_all_time(self):
-        f = self.find(evaluate({"days": [day("2026-12-23", tn=-13.6)]}, make_records(), NOW), "Tn_lo")
-        self.assertEqual((f["level"], f["scope"]), ("likely", "monthly"))
-
     def test_year_so_far_not_used_in_january(self):
         recs = make_records(last_obs={"Tx": "2027-01-02", "Tn": "2027-01-02", "RR": "2027-01-02"})
         recs["year_so_far"] = {"year": 2027, "Tx_hi": rec(9.0, "2027-01-01")}
@@ -236,8 +269,7 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(evaluate({"days": [day("2026-12-23", tx=16.0)]}, recs, NOW), [])
 
     def test_skips_closed_windows(self):
-        later = utc(2026, 12, 24, 10)
-        self.assertEqual(evaluate({"days": [day("2026-12-23", tx=16.0)]}, make_records(), later), [])
+        self.assertEqual(evaluate({"days": [day("2026-12-23", tx=16.0)]}, make_records(), utc(2026, 12, 24, 10)), [])
 
 
 class MonthTotalTests(unittest.TestCase):
@@ -248,12 +280,14 @@ class MonthTotalTests(unittest.TestCase):
     def month(self, findings, type_):
         return next((f for f in findings if f["type"] == type_), None)
 
-    def test_wettest_month_likely_with_day_it_passes(self):
+    def with_rain(self, observed):
         recs = make_records()
-        recs["month_to_date"]["RR"]["sum"] = 140.0   # ~85% of the 165.4 mm record
-        f = self.month(evaluate(self.rain_days([5, 20, 30]), recs, NOW), "month_rain")
-        self.assertEqual(f["level"], "likely")          # 140 + 27.5 (half of 55) >= 165.4
-        self.assertEqual(f["passed_on"], "2026-12-24")
+        recs["month_to_date"]["RR"]["sum"] = observed
+        return recs
+
+    def test_wettest_month_likely_with_day_it_passes(self):
+        f = self.month(evaluate(self.rain_days([5, 20, 30]), self.with_rain(140.0), NOW), "month_rain")
+        self.assertEqual((f["level"], f["passed_on"]), ("likely", "2026-12-24"))
         text = sentence(f)
         self.assertIn("could become the wettest December on record by **Thursday 24 December**", text)
         self.assertIn("140.0 mm** has fallen up to 17 December", text)
@@ -261,25 +295,25 @@ class MonthTotalTests(unittest.TestCase):
         self.assertIn("165.4 mm (December 1934)", text)
         self.assertIn("isn't in the record yet", text)
 
-    def test_wettest_month_possible_when_reliant_on_forecast_rain(self):
-        recs = make_records()
-        recs["month_to_date"]["RR"]["sum"] = 120.0
-        f = self.month(evaluate(self.rain_days([20, 30]), recs, NOW), "month_rain")
+    def test_wettest_month_possible_at_wet_end(self):
+        f = self.month(evaluate(self.rain_days([20, 30]), self.with_rain(100.0), NOW), "month_rain")
         self.assertEqual(f["level"], "possible")
-        self.assertIn("depends on the forecast rain", sentence(f))
+        self.assertIn("outside chance", sentence(f))
+        self.assertIn("wetter end of the forecast", sentence(f))
 
     def test_wettest_month_near(self):
-        recs = make_records()
-        recs["month_to_date"]["RR"]["sum"] = 140.0
-        f = self.month(evaluate(self.rain_days([5, 5, 5]), recs, NOW), "month_rain")
+        f = self.month(evaluate(self.rain_days([1, 1, 1]), self.with_rain(150.0), NOW), "month_rain")
         self.assertEqual(f["level"], "near")
-        self.assertIn("94% of the record", sentence(f))
+        self.assertIn("93% of the record", sentence(f))
 
     def test_already_wettest(self):
-        recs = make_records()
-        recs["month_to_date"]["RR"]["sum"] = 170.0
-        f = self.month(evaluate(self.rain_days([1]), recs, NOW), "month_rain")
+        f = self.month(evaluate(self.rain_days([1]), self.with_rain(170.0), NOW), "month_rain")
         self.assertIn("is already the wettest December on record", sentence(f))
+
+    def test_month_totals_use_days_beyond_the_card(self):
+        days = self.rain_days([0, 0, 0, 0, 0, 0, 0, 0, 30], start=22)   # rain on the 30th
+        f = self.month(evaluate(days, self.with_rain(140.0), NOW), "month_rain")
+        self.assertEqual(f["passed_on"], "2026-12-30")
 
     def test_no_month_rain_finding_for_ordinary_month(self):
         self.assertIsNone(self.month(evaluate(self.rain_days([2, 2]), make_records(), NOW), "month_rain"))
@@ -309,20 +343,29 @@ class MonthTotalTests(unittest.TestCase):
 
 class BuildOutlookTests(unittest.TestCase):
     def test_headline_and_attribution(self):
-        out = build_outlook({"issued": "2026-12-21T06:00Z",
+        out = build_outlook({"issued": "2026-12-21T06:00:00Z",
                              "days": [day("2026-12-22", tx=8.0, tn=2.0, spread=1),
                                       day("2026-12-23", tx=16.6, tn=2.0, spread=1)]},
                             make_records(), NOW)
         self.assertEqual(out["status"], "ok")
-        self.assertTrue(out["headline"].startswith("Records could fall"))
+        self.assertEqual(out["headline"], "Records could fall in the days ahead")
         self.assertIn("Met Office", out["attribution"])
         self.assertIn("not a Met Office product", out["disclaimer"])
         self.assertEqual(len(out["items"]), 1)
+        self.assertNotIn("pcts", out["days"][0]["Tx"])
 
-    def test_quiet_week(self):
-        out = build_outlook({"days": [day("2026-12-22", tx=8.0, tn=2.0, spread=1)]}, make_records(), NOW)
-        self.assertTrue(out["headline"].startswith("No records in sight"))
+    def test_quiet_week_and_table_limited_to_seven_days(self):
+        days = [day(f"2026-12-{d:02d}", tx=8.0, tn=2.0, spread=1) for d in range(21, 31)]
+        out = build_outlook({"days": days}, make_records(), NOW)
+        self.assertEqual(out["headline"], "No records in sight for the next 7 days")
+        self.assertEqual(len(out["days"]), 7)
         self.assertIn("close to the 1991–2020 average", out["summary"])
+
+    def test_end_to_end_from_synthetic_blended(self):
+        forecast = fcmod.observatory_days(synthetic_blended(RUN, temp_fn=lambda dt: 17.0, days=7))
+        out = build_outlook(forecast, make_records(), NOW)
+        self.assertEqual(out["headline"], "Records could fall in the days ahead")
+        self.assertIn("warmest December day on record", out["items"][0]["text"])
 
 
 if __name__ == "__main__":
