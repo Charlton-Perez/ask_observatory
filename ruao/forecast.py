@@ -11,12 +11,21 @@ Observatory day conventions (Tx and RR checked against the record, e.g. the
   Tx[D] = maximum over 09 UTC D   → 09 UTC D+1
   RR[D] = rainfall over 09 UTC D  → 09 UTC D+1   ("24h from 09GMT")
   Tn[D] = minimum over 09 UTC D-1 → 09 UTC D     (standard UK convention, assumed)
+  Tbar[D] = (Tx[D] + Tn[D]) / 2, Tdiur[D] = Tx[D] - Tn[D]   (checked: 43,000 days)
+  Pmsl[D] = sea-level pressure at 09 UTC D
+  skz[D] = sunshine 00 → 24 UTC D (electronic sensor, same WMO definition as
+           the forecast; the Campbell–Stokes sss reads well below it in winter)
+  ggx_ms[D] = max gust 00 → 24 UTC D
+  (the forecast only gives sunshine and gusts as 24 h periods ending 00 UTC;
+  the observatory's gust day may be 09–09, so gusts are approximate)
 Mapping from the forecast's 12-hour blocks and 24-hour totals:
   Tx[D] = max of the 12 h maxima ending 21 UTC D and 09 UTC D+1
   Tn[D] = min of the 12 h minima ending 21 UTC D-1 and 09 UTC D
   RR[D] = 24 h total ending 09 UTC D+1
 Taking the max (min) of two blocks' percentiles slightly approximates the
 percentile of the whole day's maximum (minimum); usually one block dominates.
+Tbar percentiles average the Tx and Tn percentiles, and Tdiur pairs high Tx
+with low Tn percentiles, so their ranges are approximate (slightly wide).
 
 Licence: Met Office Weather DataHub terms prohibit redistributing the data
 outside our application, so nothing here is written to the (public) repo.
@@ -39,11 +48,18 @@ OBSERVATORY_LON = float(os.environ.get("OBSERVATORY_LON", "-0.9378"))
 P_TMAX = "airTemperature1p5mMaximumPt12h"
 P_TMIN = "airTemperature1p5mMinimumPt12h"
 P_RAIN = "lweThicknessOfPrecipitationAmountSumPt24h"
-PARAMETERS = (P_TMAX, P_TMIN, P_RAIN)
+P_SUN = "durationOfSunshineSumPt24h"           # s, 24 h ending 00 UTC
+P_GUST = "windSpeedOfGust10mMaximumPt24h"      # m/s, 24 h ending 00 UTC
+P_PMSL = "airPressureAtSeaLevel"               # Pa, hourly
+REQUIRED = (P_TMAX, P_TMIN, P_RAIN)
+OPTIONAL = (P_SUN, P_GUST, P_PMSL)
+PARAMETERS = REQUIRED + OPTIONAL
+FIELDS = ("Tx", "Tn", "RR", "Tbar", "Tdiur", "skz", "ggx_ms", "Pmsl")
 
 # Start of each observatory-day window relative to 00 UTC on day D, in hours
 # (each window is 24 h). Used to decide when a day's value is no longer a forecast.
-WINDOWS = {"Tx": 9, "RR": 9, "Tn": 9 - 24}
+# Tbar and Tdiur need Tx, so they close with it; Pmsl is the 09 UTC reading.
+WINDOWS = {"Tx": 9, "RR": 9, "Tn": 9 - 24, "Tbar": 9, "Tdiur": 9, "skz": 0, "ggx_ms": 0, "Pmsl": 9 - 24}
 
 KELVIN = 273.15
 PERCENTILES = [5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 75, 80, 85, 90, 95]
@@ -70,13 +86,16 @@ def _monotonic(rows):
     return all(all(a <= b + 1e-9 for a, b in zip(r, r[1:])) for r in rows)
 
 
-def _unpack(coverage, name):
-    """{time: [value per percentile]} for one parameter.
+def _unpack(coverage, name, layout=None):
+    """({time: [value per percentile]}, layout) for one parameter.
 
     The flattened values array has been observed in time-major order (all
     percentiles for the first time, then the next), despite axisNames listing
-    percentiles first. Percentiles must increase, so pick whichever layout
-    gives monotonic rows, and refuse data that fits neither.
+    percentiles first. Percentiles must increase, so with layout=None pick
+    whichever layout gives monotonic rows (refusing data that fits neither);
+    otherwise use the given layout and refuse it if the rows aren't monotonic.
+    A parameter that hardly varies in time can look monotonic both ways, so
+    callers detect the layout on maximum temperature and impose it on the rest.
     """
     axes = coverage["domain"]["axes"]
     times = axes["t"]["values"]
@@ -85,15 +104,15 @@ def _unpack(coverage, name):
     n, p = len(times), len(pcts)
     if len(values) != n * p:
         raise ValueError(f"{name}: expected {n * p} values, got {len(values)}")
-    time_major = [[values[j * p + i] for i in range(p)] for j in range(n)]
-    if _monotonic(time_major):
-        rows = time_major
-    else:
-        pct_major = [[values[i * n + j] for i in range(p)] for j in range(n)]
-        if not _monotonic(pct_major):
-            raise ValueError(f"{name}: percentile values are not monotonic in either layout")
-        rows = pct_major
-    return pcts, dict(zip(times, rows))
+    layouts = {
+        "time-major": lambda: [[values[j * p + i] for i in range(p)] for j in range(n)],
+        "percentile-major": lambda: [[values[i * n + j] for i in range(p)] for j in range(n)],
+    }
+    for candidate in ([layout] if layout else list(layouts)):
+        rows = layouts[candidate]()
+        if _monotonic(rows):
+            return pcts, dict(zip(times, rows)), candidate
+    raise ValueError(f"{name}: percentile values are not monotonic in the {layout or 'either'} layout")
 
 
 def _t(dt):
@@ -112,19 +131,28 @@ def observatory_days(response):
 
     Returns {"issued", "location", "percentiles": [5, 10, …, 95], "days": [
         {"date": "YYYY-MM-DD",
-         "Tx" / "Tn" / "RR": {"central": p50, "low": p10, "high": p90, "pcts": [...]} | None}
-    ]}  — °C and mm. A day is included if any of its values is available.
+         field: {"central": p50, "low": p10, "high": p90, "pcts": [...]} | None  for each of FIELDS}
+    ]}  — °C, mm, hours, m/s and hPa. A day is included if Tx, Tn or RR is available.
     """
     coverages = {next(iter(c["ranges"])): c for c in response["coverages"]}
-    missing = [p for p in PARAMETERS if p not in coverages]
+    missing = [p for p in REQUIRED if p not in coverages]
     if missing:
         raise ValueError(f"Blended response is missing {missing}")
 
-    pcts, tmax = _unpack(coverages[P_TMAX], P_TMAX)
-    _, tmin = _unpack(coverages[P_TMIN], P_TMIN)
-    _, rain = _unpack(coverages[P_RAIN], P_RAIN)
+    pcts, tmax, layout = _unpack(coverages[P_TMAX], P_TMAX)
+    _, tmin, _ = _unpack(coverages[P_TMIN], P_TMIN, layout)
+    _, rain, _ = _unpack(coverages[P_RAIN], P_RAIN, layout)
     if pcts != [float(p) for p in PERCENTILES]:
         raise ValueError(f"Unexpected percentile levels {pcts}")
+    optional = {}
+    for name in OPTIONAL:
+        if name in coverages:
+            try:
+                p_, series, _ = _unpack(coverages[name], name, layout)
+            except ValueError:
+                continue  # an optional parameter that doesn't parse is left out
+            if p_ == pcts:
+                optional[name] = series
 
     times = [datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
              for t in coverages[P_TMAX]["domain"]["axes"]["t"]["values"]]
@@ -138,15 +166,26 @@ def observatory_days(response):
         tn_keys = (_t(midnight - timedelta(hours=3)), _t(midnight + timedelta(hours=9)))
         rr_key = _t(midnight + timedelta(hours=33))
 
-        tx = tn = rr = None
+        v = dict.fromkeys(FIELDS)
         if all(k in tmax for k in tx_keys):
-            tx = _summary(pcts, [max(a, b) - KELVIN for a, b in zip(tmax[tx_keys[0]], tmax[tx_keys[1]])])
+            v["Tx"] = [max(a, b) - KELVIN for a, b in zip(tmax[tx_keys[0]], tmax[tx_keys[1]])]
         if all(k in tmin for k in tn_keys):
-            tn = _summary(pcts, [min(a, b) - KELVIN for a, b in zip(tmin[tn_keys[0]], tmin[tn_keys[1]])])
+            v["Tn"] = [min(a, b) - KELVIN for a, b in zip(tmin[tn_keys[0]], tmin[tn_keys[1]])]
         if rr_key in rain:
-            rr = _summary(pcts, [max(0.0, v) * 1000 for v in rain[rr_key]])
-        if tx or tn or rr:
-            days.append({"date": d.isoformat(), "Tx": tx, "Tn": tn, "RR": rr})
+            v["RR"] = [max(0.0, x) * 1000 for x in rain[rr_key]]
+        if v["Tx"] and v["Tn"]:
+            v["Tbar"] = [(a + b) / 2 for a, b in zip(v["Tx"], v["Tn"])]
+            v["Tdiur"] = [max(0.0, a - b) for a, b in zip(v["Tx"], reversed(v["Tn"]))]
+        midnight_next = _t(midnight + timedelta(hours=24))
+        if midnight_next in optional.get(P_SUN, {}):
+            v["skz"] = [max(0.0, x) / 3600 for x in optional[P_SUN][midnight_next]]
+        if midnight_next in optional.get(P_GUST, {}):
+            v["ggx_ms"] = list(optional[P_GUST][midnight_next])
+        nine = _t(midnight + timedelta(hours=9))
+        if nine in optional.get(P_PMSL, {}):
+            v["Pmsl"] = [x / 100 for x in optional[P_PMSL][nine]]
+        if v["Tx"] or v["Tn"] or v["RR"]:
+            days.append({"date": d.isoformat(), **{f: v[f] and _summary(pcts, v[f]) for f in FIELDS}})
         d += timedelta(days=1)
 
     axes = coverages[P_TMAX]["domain"]["axes"]

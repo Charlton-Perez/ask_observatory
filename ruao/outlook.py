@@ -38,7 +38,7 @@ from .stats import MONTH_NAMES, season_of
 DISPLAY_DAYS = 7
 LIKELY_CHANCE = 0.5
 POSSIBLE_CHANCE = 0.1
-NEAR_MARGIN = {"Tx": 1.0, "Tn": 1.0}
+NEAR_MARGIN = {"Tx": 1.0, "Tn": 1.0, "Tbar": 1.0, "Tdiur": 1.0, "skz": 0.3, "ggx_ms": 2.0, "Pmsl": 3.0}
 NEAR_MONTH_TEMP = 0.3            # °C from a monthly mean-temperature record
 NEAR_MONTH_RAIN_FRACTION = 0.9   # projected month total as a fraction of the record
 MIN_KNOWN_FRACTION = 0.6         # share of the month observed or forecast before projecting a mean
@@ -53,14 +53,43 @@ DISCLAIMER = ("Outlook produced by the University of Reading from Met Office for
 LEVEL_RANK = {"likely": 3, "possible": 2, "near": 1}
 SCOPE_RANK = {"all_time": 4, "month_total": 3, "monthly": 3, "year": 2, "season": 1}
 
-# Daily record kinds: quantity, superlative, noun, all-time phrase.
+# Daily record kinds, in priority order: quantity, superlative, noun, all-time
+# phrase, verb ("Friday could be the warmest day" / "could see the lowest pressure").
 KIND_TEXT = {
-    "Tx_hi": ("maximum", "warmest", "day", "the highest temperature ever recorded at the observatory"),
-    "Tx_lo": ("maximum", "coldest", "day", "the lowest daily maximum ever recorded at the observatory"),
-    "Tn_hi": ("minimum", "warmest", "night", "the highest overnight minimum ever recorded at the observatory"),
-    "Tn_lo": ("minimum", "coldest", "night", "the lowest temperature ever recorded at the observatory"),
-    "RR_hi": ("rainfall", "wettest", "day", "the wettest day ever recorded at the observatory"),
+    "Tx_hi": ("maximum", "warmest", "day", "the highest temperature ever recorded at the observatory", "be"),
+    "Tn_lo": ("minimum", "coldest", "night", "the lowest temperature ever recorded at the observatory", "be"),
+    "RR_hi": ("rainfall", "wettest", "day", "the wettest day ever recorded at the observatory", "be"),
+    "Tx_lo": ("maximum", "coldest", "day", "the lowest daily maximum ever recorded at the observatory", "be"),
+    "Tn_hi": ("minimum", "warmest", "night", "the highest overnight minimum ever recorded at the observatory", "be"),
+    "Tbar_hi": ("daily mean temperature", "highest", "daily mean temperature",
+                "the highest daily mean temperature ever recorded at the observatory", "see"),
+    "Tbar_lo": ("daily mean temperature", "lowest", "daily mean temperature",
+                "the lowest daily mean temperature ever recorded at the observatory", "see"),
+    "ggx_ms_hi": ("maximum gust", "strongest", "gust", "the strongest gust ever recorded at the observatory", "see"),
+    "Pmsl_hi": ("09 UTC sea-level pressure", "highest", "sea-level pressure",
+                "the highest sea-level pressure ever recorded at the observatory", "see"),
+    "Pmsl_lo": ("09 UTC sea-level pressure", "lowest", "sea-level pressure",
+                "the lowest sea-level pressure ever recorded at the observatory", "see"),
+    "skz_hi": ("sunshine", "sunniest", "day", "the sunniest day ever recorded at the observatory", "be"),
+    "Tdiur_hi": ("temperature range", "largest", "daily temperature range",
+                 "the largest daily temperature range ever recorded at the observatory", "see"),
+    "Tdiur_lo": ("temperature range", "smallest", "daily temperature range",
+                 "the smallest daily temperature range ever recorded at the observatory", "see"),
 }
+KIND_RANK = {k: i for i, k in enumerate(KIND_TEXT)}
+# "Of the year / season so far" items; the derived and minor variables only
+# count when they reach an actual record, to keep the list from filling up.
+SO_FAR_KINDS = {"Tx_hi", "Tx_lo", "Tn_hi", "Tn_lo", "RR_hi", "ggx_ms_hi", "Pmsl_hi", "Pmsl_lo"}
+
+# The line under the day table: monthly records for max, min and rain.
+MONTH_RECORD_LINE = [("Tx_hi", "Highest max"), ("Tx_lo", "Lowest max"), ("Tn_hi", "Highest min"),
+                     ("Tn_lo", "Lowest min"), ("RR_hi", "Wettest day")]
+
+
+def split_kind(kind):
+    """'ggx_ms_hi' → ('ggx_ms', 'hi')."""
+    field, direction = kind.rsplit("_", 1)
+    return field, direction
 
 
 # ── Formatting helpers ────────────────────────────────────────────────────────
@@ -84,8 +113,27 @@ def month_label(ym):
 
 
 def fmt(value, field):
-    text = f"{value:.1f} mm" if field == "RR" else f"{value:.1f}°C"
+    if field == "RR":
+        text = f"{value:.1f} mm"
+    elif field == "skz":
+        text = f"{value:.1f} hours"
+    elif field == "ggx_ms":
+        text = f"{value:.1f} m/s ({value * 2.237:.0f} mph)"
+    elif field == "Pmsl":
+        text = f"{value:.1f} hPa"
+    else:
+        text = f"{value:.1f}°C"
     return text.replace("-", "−")  # typographic minus sign
+
+
+def fmt_range(low, high, field):
+    """'14.2°C to 18.2°C', '6.8 to 7.2 hours', '13.2 to 17.8 m/s (30 to 40 mph)'."""
+    if field == "ggx_ms":
+        return f"{low:.1f} to {high:.1f} m/s ({low * 2.237:.0f} to {high * 2.237:.0f} mph)"
+    if field in ("skz", "Pmsl", "RR"):
+        unit = fmt(high, field).split(" ", 1)[1]
+        return f"{low:.1f} to {high:.1f} {unit}".replace("-", "−")
+    return f"{fmt(low, field)} to {fmt(high, field)}"
 
 
 def _when(entry):
@@ -133,7 +181,7 @@ def _beats(kind, value, threshold):
 
 def _daily_level(kind, fc, entries, scope):
     """(level, chance) against a record table, or (None, chance)."""
-    field, direction = kind[:2], kind[3:]
+    field, direction = split_kind(kind)
     c = fc.get("central")
     if c is None:
         return None, None
@@ -159,7 +207,7 @@ def _so_far_level(kind, fc, entry):
     c = fc.get("central")
     if c is None:
         return None, None
-    p = chance(fc, entry["value"], kind[3:])
+    p = chance(fc, entry["value"], split_kind(kind)[1])
     if p is None:
         p = 0.6 if _beats(kind, c, entry["value"]) and c != entry["value"] else 0.0
     return ("likely" if p >= LIKELY_CHANCE else None), p
@@ -173,6 +221,9 @@ def _daily_candidates(forecast, records, now):
     last_obs = records.get("last_obs", {})
     ysf = records.get("year_so_far") or {}
     ssf = records.get("season_so_far") or {}
+    first_year = (records.get("first_date") or "0000")[:4]
+    # Fields whose record starts later than the rest get "(records from 2007)".
+    starts_late = {f: d[:4] for f, d in (records.get("field_start") or {}).items() if d and d[:4] > first_year}
     out = []
     # Most extreme median on earlier forecast days, per kind: a later day is
     # only "the coldest so far" if it also beats the forecast days before it.
@@ -183,7 +234,7 @@ def _daily_candidates(forecast, records, now):
             continue
         d = _d(iso)
         for kind in KIND_TEXT:
-            field = kind[:2]
+            field = split_kind(kind)[0]
             fc = day.get(field)
             # Skip windows that have already closed or are already in the record.
             if not fc or _window_end(iso, field) <= now or (last_obs.get(field) and iso <= last_obs[field]):
@@ -196,14 +247,15 @@ def _daily_candidates(forecast, records, now):
 
             def add(scope, entries, level, p, **extra):
                 out.append({"type": "daily", "date": iso, "kind": kind, "field": field, "scope": scope,
-                            "level": level, "chance": p, "forecast": fc, "entries": entries, **extra})
+                            "level": level, "chance": p, "forecast": fc, "entries": entries,
+                            "since": starts_late.get(field), **extra})
 
             for scope, table in (("all_time", records["all_time"]), ("monthly", records["monthly"].get(iso[5:7]))):
                 if table and table.get(kind):
                     level, p = _daily_level(kind, fc, table[kind], scope)
                     if level:
                         add(scope, table[kind], level, p)
-            if not beats_prior:
+            if not beats_prior or kind not in SO_FAR_KINDS:
                 continue
             entry = ysf.get(kind)
             if entry and d.year == ysf.get("year") and d.timetuple().tm_yday >= MIN_YEAR_DAY:
@@ -237,7 +289,7 @@ def _select_daily(candidates):
     # Actual records before year / season "so far" items, whatever their level.
     def order(key):
         return (key[0] in ("year", "season"), -max(LEVEL_RANK[c["level"]] for c in groups[key]),
-                -SCOPE_RANK[key[0]])
+                -SCOPE_RANK[key[0]], KIND_RANK[key[1]])
 
     for (scope, kind) in sorted(groups, key=order):
         group = [c for c in groups[(scope, kind)] if (c["date"], kind) not in covered]
@@ -255,7 +307,7 @@ def _select_daily(candidates):
 
 def daily_sentence(f):
     kind, field, scope = f["kind"], f["field"], f["scope"]
-    quantity, sup, noun, all_time = KIND_TEXT[kind]
+    quantity, sup, noun, all_time, verb = KIND_TEXT[kind]
     when = day_label(f["date"])
     fc = f["forecast"]
     c = fmt(fc["central"], field)
@@ -263,25 +315,26 @@ def daily_sentence(f):
     month = MONTH_NAMES[_d(f["date"]).month - 1]
     rng = ""
     if fc.get("low") is not None and fc.get("high") is not None:
-        rng = f" (likely range {fmt(fc['low'], field)} to {fmt(fc['high'], field)})"
+        rng = f" (likely range {fmt_range(fc['low'], fc['high'], field)})"
     rain_window = " in the 24 hours from 09 UTC" if field == "RR" else ""
     odds = chance_text(f["chance"]) if f.get("chance") is not None else None
+    since = f" (records from {f['since']})" if f.get("since") else ""
 
     if scope == "all_time":
-        subject = all_time
+        subject = all_time + since
     elif scope == "monthly":
-        subject = f"the {sup} {month} {noun} on record"
+        subject = f"the {sup} {month} {noun} on record{since}"
     elif scope == "season":
         subject = f"the {sup} {noun} of the {season_of(f['date'])[0]} so far"
     else:
         subject = f"the {sup} {noun} of {_d(f['date']).year} so far"
 
     if scope in ("year", "season"):
-        text = (f"**{when}** could be {subject}: forecast {quantity} **{c}**{rain_window}{rng}, "
+        text = (f"**{when}** could {verb} {subject}: forecast {quantity} **{c}**{rain_window}{rng}, "
                 f"compared with {rec}.")
     elif f["level"] in ("likely", "possible"):
-        lead = f"**{when}** could be {subject}" if f["level"] == "likely" else \
-               f"There is an outside chance **{when}** could be {subject}"
+        lead = f"**{when}** could {verb} {subject}" if f["level"] == "likely" else \
+               f"There is an outside chance **{when}** could {verb} {subject}"
         text = (f"{lead}: forecast {quantity} **{c}**{rain_window}{rng}, with {odds} of reaching "
                 f"the record of **{rec}**.")
     else:  # near, monthly only
@@ -291,7 +344,7 @@ def daily_sentence(f):
                     f"of **{rec}** ({odds} of reaching it).")
         else:
             text = (f"**{when}**: the forecast {quantity} of **{c}**{rain_window} would rank among the "
-                    f"three {sup} {month} {noun}s on record (record **{rec}**).")
+                    f"three {sup} {month} {noun}s on record{since} (record **{rec}**).")
 
     if f.get("also"):
         verb = "also do so" if scope in ("year", "season") else "also reach it"
@@ -481,7 +534,7 @@ def evaluate(forecast, records, now=None):
                 findings.append(f)
     # Records first (by level, then scope), then year / season so far.
     findings.sort(key=lambda f: (f["scope"] in ("year", "season"), -LEVEL_RANK[f["level"]],
-                                 -SCOPE_RANK[f["scope"]], f["date"]))
+                                 -SCOPE_RANK[f["scope"]], KIND_RANK.get(f.get("kind"), 0), f["date"]))
     return findings
 
 
@@ -517,6 +570,22 @@ def anomaly_summary(forecast, records, now=None):
     else:
         body = f"forecast {parts[0][0]} are {descs[0]}, and {parts[1][0]} {descs[1]},"
     return f"Over the next {days} days, {body} the {period} average for the time of year."
+
+
+def month_records(days, records):
+    """Monthly records for the month covering most of the table's days (the
+    later month on a tie), e.g. {"month": "January", "items": [{"label": "Highest max",
+    "text": "15.3°C (24 January 2024)"}, …]}."""
+    counts = {}
+    for d in days:
+        counts[d["date"][5:7]] = counts.get(d["date"][5:7], 0) + 1
+    if not counts:
+        return None
+    mm = max(counts, key=lambda m: (counts[m], [d["date"][5:7] for d in days].index(m)))
+    table = (records.get("monthly") or {}).get(mm) or {}
+    items = [{"label": label, "text": record_text(table[kind], split_kind(kind)[0])}
+             for kind, label in MONTH_RECORD_LINE if table.get(kind)]
+    return {"month": MONTH_NAMES[int(mm) - 1], "items": items} if items else None
 
 
 def build_outlook(forecast, records, now=None):
@@ -555,6 +624,7 @@ def build_outlook(forecast, records, now=None):
         "summary": anomaly_summary(forecast, records, now),
         "items": items,
         "days": table,
+        "month_records": month_records(table, records),
         "attribution": ATTRIBUTION,
         "disclaimer": DISCLAIMER,
     }

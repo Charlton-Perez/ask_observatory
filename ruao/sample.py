@@ -10,7 +10,7 @@ invented. Never show them to users as a real forecast.
 import math
 from datetime import datetime, timedelta, timezone
 
-from .forecast import P_RAIN, P_TMAX, P_TMIN, PERCENTILES
+from .forecast import P_GUST, P_PMSL, P_RAIN, P_SUN, P_TMAX, P_TMIN, PERCENTILES
 
 # Standard-normal quantiles for the percentile levels.
 Z = {5: -1.645, 10: -1.282, 15: -1.036, 20: -0.842, 25: -0.674, 30: -0.524, 40: -0.253, 50: 0.0,
@@ -38,11 +38,14 @@ def _coverage(name, times, rows, period_hours, unit):
     }
 
 
-def synthetic_blended(run=None, temp_fn=None, rain_fn=None, days=7, spread=1.5, layout="time-major"):
+def synthetic_blended(run=None, temp_fn=None, rain_fn=None, days=7, spread=1.5, layout="time-major",
+                      sun_fn=None, gust_fn=None, pmsl_fn=None, extras=True):
     """temp_fn(dt) → °C at instant dt; rain_fn(dt) → mm/h at dt (the median).
+    sun_fn(day) → hours and gust_fn(day) → m/s for the 00–24 UTC day; pmsl_fn(dt) → hPa.
 
     Temperature percentiles are median ± spread × normal quantile; rain
-    percentiles scale the median from 0 (5th) to 2.5× (95th).
+    percentiles scale the median from 0 (5th) to 2.5× (95th). Set extras=False
+    to omit sunshine, gust and pressure (they are optional in the parser).
     """
     run = run or datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     temp_fn = temp_fn or (lambda dt: 7.0 + 3.0 * math.sin((dt.hour - 9) / 24 * 2 * math.pi))
@@ -66,6 +69,16 @@ def synthetic_blended(run=None, temp_fn=None, rain_fn=None, days=7, spread=1.5, 
 
     coverages = [_coverage(P_TMAX, t3, tmax, 12, "K"), _coverage(P_TMIN, t3, tmin, 12, "K"),
                  _coverage(P_RAIN, t1, rain_rows, 24, "m")]
+    if extras:
+        sun_fn = sun_fn or (lambda d: 2.0)
+        gust_fn = gust_fn or (lambda d: 10.0)
+        pmsl_fn = pmsl_fn or (lambda dt: 1015.0)
+        t24 = [t for t in t1 if t.hour == 0]
+        sun = [[max(0.0, sun_fn(t - timedelta(days=1)) + 0.5 * Z[p]) * 3600 for p in PERCENTILES] for t in t24]
+        gust = [[gust_fn(t - timedelta(days=1)) + 2.0 * Z[p] for p in PERCENTILES] for t in t24]
+        pmsl = [[(pmsl_fn(t) + 3.0 * Z[p]) * 100 for p in PERCENTILES] for t in t1]
+        coverages += [_coverage(P_SUN, t24, sun, 24, "s"), _coverage(P_GUST, t24, gust, 24, "m s-1"),
+                      _coverage(P_PMSL, t1, pmsl, 0, "Pa")]
     if layout == "percentile-major":
         for c in coverages:
             r = next(iter(c["ranges"].values()))

@@ -20,14 +20,26 @@ MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
 
 # Record categories used by the outlook: (key, field, "hi"|"lo").
 RECORD_KINDS = [
-    ("Tx_hi", "Tx", "hi"),   # highest maximum (warmest day)
-    ("Tx_lo", "Tx", "lo"),   # lowest maximum (coldest day)
-    ("Tn_hi", "Tn", "hi"),   # highest minimum (warmest night)
-    ("Tn_lo", "Tn", "lo"),   # lowest minimum (coldest night)
-    ("RR_hi", "RR", "hi"),   # wettest day
+    ("Tx_hi", "Tx", "hi"),          # highest maximum (warmest day)
+    ("Tx_lo", "Tx", "lo"),          # lowest maximum (coldest day)
+    ("Tn_hi", "Tn", "hi"),          # highest minimum (warmest night)
+    ("Tn_lo", "Tn", "lo"),          # lowest minimum (coldest night)
+    ("RR_hi", "RR", "hi"),          # wettest day
+    ("Tbar_hi", "Tbar", "hi"),      # highest daily mean temperature, (Tx + Tn) / 2
+    ("Tbar_lo", "Tbar", "lo"),
+    ("Tdiur_hi", "Tdiur", "hi"),    # largest daily temperature range, Tx - Tn
+    ("Tdiur_lo", "Tdiur", "lo"),
+    ("skz_hi", "skz", "hi"),        # sunniest day (hours, electronic Kipp & Zonen sensor, from 2009;
+                                    # the forecast uses the same WMO definition, whereas the Campbell-Stokes
+                                    # sss reads well below it in winter)
+    ("ggx_ms_hi", "ggx_ms", "hi"),  # strongest 3-s gust (m/s, from 2007)
+    ("Pmsl_hi", "Pmsl", "hi"),      # highest 09 UTC sea-level pressure
+    ("Pmsl_lo", "Pmsl", "lo"),
 ]
+RECORD_FIELDS = list(dict.fromkeys(f for _, f, _ in RECORD_KINDS))
 TOP_N = 3
 CLIM_HALF_WINDOW = 7  # days either side of a calendar date for the climatology
+CLIM_FIELDS = ("Tx", "Tn", "RR")
 
 
 def wmo_period(today):
@@ -117,39 +129,48 @@ def _ranked(entries, direction, n=TOP_N):
     return sorted(entries, key=lambda e: (sign * e["value"], e["date"]))[:n]
 
 
+def _value(r, field):
+    """A record field, deriving Tbar and Tdiur from Tx and Tn where the CSV lacks them."""
+    v = r.get(field)
+    if v is None and field in ("Tbar", "Tdiur") and r["Tx"] is not None and r["Tn"] is not None:
+        v = round((r["Tx"] + r["Tn"]) / 2 if field == "Tbar" else r["Tx"] - r["Tn"], 2)
+    return v
+
+
 def _record_tables(rows, key_fn):
     buckets = {}
     for r in rows:
         k = key_fn(r["date"])
-        b = buckets.setdefault(k, {f: [] for f in ("Tx", "Tn", "RR")})
-        for f in ("Tx", "Tn", "RR"):
-            if r[f] is not None:
-                b[f].append({"date": r["date"], "value": r[f]})
+        b = buckets.setdefault(k, {f: [] for f in RECORD_FIELDS})
+        for f in RECORD_FIELDS:
+            v = _value(r, f)
+            if v is not None:
+                b[f].append({"date": r["date"], "value": v})
     out = {}
     for k, b in sorted(buckets.items()):
         out[k] = {kind: _ranked(b[f], d) for kind, f, d in RECORD_KINDS}
-        out[k]["n"] = {f: len(b[f]) for f in ("Tx", "Tn", "RR")}
+        out[k]["n"] = {f: len(b[f]) for f in RECORD_FIELDS}
     return out
 
 
 def _calendar_climatology(rows, start_year, end_year):
-    """Mean Tx and Tn for each MM-DD over the normal period, ±CLIM_HALF_WINDOW days."""
+    """Mean Tx, Tn and daily rainfall for each MM-DD over the normal period, ±CLIM_HALF_WINDOW days."""
     keys = [(date(2000, 1, 1) + timedelta(days=i)).strftime("%m-%d") for i in range(366)]
     pos = {k: i for i, k in enumerate(keys)}
-    sums = {f: [[0.0, 0] for _ in keys] for f in ("Tx", "Tn")}
+    sums = {f: [[0.0, 0] for _ in keys] for f in CLIM_FIELDS}
     for r in rows:
         y = int(r["date"][:4])
         if not start_year <= y <= end_year:
             continue
         i = pos[r["date"][5:]]
-        for f in ("Tx", "Tn"):
+        for f in CLIM_FIELDS:
             if r[f] is not None:
                 sums[f][i][0] += r[f]
                 sums[f][i][1] += 1
     clim = {}
     for i, k in enumerate(keys):
         entry = {}
-        for f in ("Tx", "Tn"):
+        for f in CLIM_FIELDS:
             s = n = 0
             for off in range(-CLIM_HALF_WINDOW, CLIM_HALF_WINDOW + 1):
                 tot, cnt = sums[f][(i + off) % 366]
@@ -173,7 +194,8 @@ def _year_so_far(rows, as_of):
     year_rows = [r for r in rows if r["date"][:4] == year]
     out = {"year": int(year)}
     for kind, field, direction in RECORD_KINDS:
-        vals = [{"date": r["date"], "value": r[field]} for r in year_rows if r[field] is not None]
+        vals = [{"date": r["date"], "value": _value(r, field)} for r in year_rows
+                if _value(r, field) is not None]
         out[kind] = _ranked(vals, direction, 1)[0] if vals else None
     return out
 
@@ -196,7 +218,8 @@ def _season_so_far(rows, as_of):
     season_rows = [r for r in rows if r["date"] >= start]
     out = {"season": name, "start": start, "label": label}
     for kind, field, direction in RECORD_KINDS:
-        vals = [{"date": r["date"], "value": r[field]} for r in season_rows if r[field] is not None]
+        vals = [{"date": r["date"], "value": _value(r, field)} for r in season_rows
+                if _value(r, field) is not None]
         out[kind] = _ranked(vals, direction, 1)[0] if vals else None
     return out
 
@@ -254,16 +277,17 @@ def _month_to_date(aggregates, last_obs):
 def build_records(rows, today=None):
     today = today or date.today()
     start, end, label = wmo_period(today)
-    last = {f: _last_date(rows, f) for f in ("Tx", "Tn", "RR")}
+    last = {f: _last_date(rows, f) for f in RECORD_FIELDS}
     aggregates = _month_aggregates(rows)
     return {
         "first_date": rows[0]["date"],
+        "field_start": {f: next((r["date"] for r in rows if r[f] is not None), None) for f in RECORD_FIELDS},
         "last_obs": last,
         "normals_period": label,
         "all_time": _record_tables(rows, lambda d: "all")["all"],
         "monthly": _record_tables(rows, lambda d: d[5:7]),
         "monthly_totals": _monthly_total_records(aggregates),
-        "month_to_date": _month_to_date(aggregates, max(v for v in last.values() if v)),
+        "month_to_date": _month_to_date(aggregates, max(last[f] for f in ("Tx", "Tn", "RR") if last[f])),
         "climatology": _calendar_climatology(rows, start, end),
         "year_so_far": _year_so_far(rows, last["Tx"]),
         "season_so_far": _season_so_far(rows, last["Tx"]),

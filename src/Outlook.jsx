@@ -33,7 +33,8 @@ function DayTable({ days, period }) {
           <th>Average max</th>
           <th>Forecast min</th>
           <th>Average min</th>
-          <th>Rain</th>
+          <th>Forecast rain</th>
+          <th>Average rain</th>
         </tr>
       </thead>
       <tbody>
@@ -56,6 +57,7 @@ function DayTable({ days, period }) {
                 <span className={styles.range}>{`${d.RR.low.toFixed(1)} to ${d.RR.high.toFixed(1)} mm`}</span>
               )}
             </td>
+            <td title={`${period} average`}>{d.clim?.RR != null ? `${d.clim.RR.toFixed(1)} mm` : '–'}</td>
           </tr>
         ))}
       </tbody>
@@ -105,10 +107,21 @@ export default function Outlook({ outlook, loading, compact }) {
             <details className={styles.details}>
               <summary>Day by day: forecast against the average</summary>
               <DayTable days={outlook.days} period={outlook.normals_period ?? '1991–2020'} />
+              {outlook.month_records?.items?.length > 0 && (
+                <p className={styles.records}>
+                  <strong>{outlook.month_records.month} records:</strong>{' '}
+                  {outlook.month_records.items.map((r, i) => (
+                    <span key={r.label}>
+                      {i > 0 && ' · '}
+                      {r.label} {r.text}
+                    </span>
+                  ))}
+                </p>
+              )}
               <p className={styles.note}>
                 Observatory days run 09–09 UTC. Forecast values are the median of the Met Office blended
-                probabilistic forecast; ranges are its 10th to 90th percentiles. Averages are for{' '}
-                {outlook.normals_period ?? '1991–2020'}, for the time of year.
+                probabilistic forecast; ranges are its 10th to 90th percentiles. Averages are the observatory's{' '}
+                {outlook.normals_period ?? '1991–2020'} means for the time of year (each date ±7 days).
               </p>
             </details>
           )}

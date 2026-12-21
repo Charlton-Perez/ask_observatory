@@ -127,6 +127,13 @@
   font-size: 0.72rem;
 }
 
+.records {
+  margin-top: 8px;
+  font-size: 0.8rem;
+  color: #555;
+  line-height: 1.5;
+}
+
 .note {
   margin-top: 6px;
   font-size: 0.75rem;

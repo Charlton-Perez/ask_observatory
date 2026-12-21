@@ -20,8 +20,9 @@ def rec(value, date):
     return {"value": value, "date": date}
 
 
-def clim_all(tx=8.0, tn=2.0):
-    return {(_date(2000, 1, 1) + timedelta(days=i)).strftime("%m-%d"): {"Tx": tx, "Tn": tn} for i in range(366)}
+def clim_all(tx=8.0, tn=2.0, rr=2.0):
+    return {(_date(2000, 1, 1) + timedelta(days=i)).strftime("%m-%d"): {"Tx": tx, "Tn": tn, "RR": rr}
+            for i in range(366)}
 
 
 def make_records(**overrides):
@@ -40,7 +41,22 @@ def make_records(**overrides):
             "Tn_hi": [rec(12.8, "2015-12-27"), rec(12.4, "1985-12-03"), rec(12.0, "1986-12-05")],
             "Tn_lo": [rec(-13.4, "1981-12-13"), rec(-12.8, "1908-12-30"), rec(-11.9, "1908-12-31")],
             "RR_hi": [rec(43.2, "1954-12-08"), rec(35.8, "1989-12-20"), rec(33.5, "1919-12-01")],
-        }},
+            "Tbar_hi": [rec(13.6, "2015-12-17"), rec(13.0, "2015-12-19"), rec(12.9, "1985-12-02")],
+            "Tbar_lo": [rec(-5.3, "1908-12-29"), rec(-4.0, "1981-12-12"), rec(-3.9, "2010-12-20")],
+            "Tdiur_hi": [rec(18.2, "1981-12-13"), rec(15.0, "1908-12-30"), rec(14.5, "1938-12-20")],
+            "Tdiur_lo": [rec(0.0, "1995-12-23"), rec(0.1, "1920-12-01"), rec(0.2, "1960-12-01")],
+            "skz_hi": [rec(7.4, "2019-12-02"), rec(7.3, "2022-12-08"), rec(7.2, "2017-12-28")],
+            "ggx_ms_hi": [rec(29.9, "2013-12-24"), rec(25.0, "2015-12-26"), rec(24.0, "2011-12-08")],
+            "Pmsl_hi": [rec(1045.2, "2006-12-22"), rec(1044.0, "1926-12-10"), rec(1043.5, "1991-12-28")],
+            "Pmsl_lo": [rec(966.0, "1954-12-09"), rec(968.0, "1929-12-22"), rec(969.0, "1912-12-05")],
+        },
+            "01": {"Tx_hi": [rec(15.3, "2024-01-24")], "Tx_lo": [rec(-6.8, "1987-01-12")],
+                   "Tn_hi": [rec(12.0, "2003-01-01")], "Tn_lo": [rec(-14.5, "1982-01-14")],
+                   "RR_hi": [rec(40.0, "1925-01-03")]},
+        },
+        "first_date": "1908-01-01",
+        "field_start": {"Tx": "1908-01-01", "Tn": "1908-01-01", "RR": "1908-01-01", "Tbar": "1908-01-01",
+                        "Tdiur": "1908-01-01", "skz": "2009-01-01", "ggx_ms": "2007-01-01", "Pmsl": "1908-01-01"},
         "monthly_totals": {"12": {
             "RR_total_hi": [rec(165.4, "1934-12"), rec(151.2, "1914-12"), rec(150.7, "1989-12")],
             "Tmean_hi": [rec(10.83, "2015-12"), rec(8.51, "1934-12"), rec(8.03, "1974-12")],
@@ -71,11 +87,16 @@ def rain_summary(v):
     return {"central": v, "low": pcts[1], "high": pcts[-2], "pcts": pcts}
 
 
-def day(date, tx=None, tn=None, rr=None, spread=2.0):
-    return {"date": date,
-            "Tx": None if tx is None else temp_summary(tx, spread),
-            "Tn": None if tn is None else temp_summary(tn, spread),
-            "RR": None if rr is None else rain_summary(rr)}
+def day(date, tx=None, tn=None, rr=None, spread=2.0, **others):
+    """others: Tbar, Tdiur, skz, ggx_ms, Pmsl as (median, spread) or a median."""
+    out = {"date": date,
+           "Tx": None if tx is None else temp_summary(tx, spread),
+           "Tn": None if tn is None else temp_summary(tn, spread),
+           "RR": None if rr is None else rain_summary(rr)}
+    for field, v in others.items():
+        median, sp = v if isinstance(v, tuple) else (v, spread)
+        out[field] = temp_summary(median, sp)
+    return out
 
 
 class BlendedParsingTests(unittest.TestCase):
@@ -115,6 +136,27 @@ class BlendedParsingTests(unittest.TestCase):
         values[len(values) // 2] += 50
         with self.assertRaises(ValueError):
             fcmod.observatory_days(resp)
+
+    def test_extra_variables(self):
+        days = self.days(temp_fn=lambda dt: 10.0 if dt.hour >= 12 else 4.0, spread=0.5,
+                         sun_fn=lambda d: 5.0 if d.day == 23 else 1.0,
+                         gust_fn=lambda d: 20.0 if d.day == 23 else 8.0,
+                         pmsl_fn=lambda dt: 980.0 if dt == utc(2026, 12, 23, 9) else 1010.0)
+        d = days["2026-12-23"]
+        self.assertAlmostEqual(d["skz"]["central"], 5.0, places=1)      # 00–24 UTC on the 23rd
+        self.assertAlmostEqual(d["ggx_ms"]["central"], 20.0, places=1)
+        self.assertAlmostEqual(d["Pmsl"]["central"], 980.0, places=1)   # 09 UTC reading
+        self.assertAlmostEqual(days["2026-12-22"]["Pmsl"]["central"], 1010.0, places=1)
+        self.assertAlmostEqual(d["Tbar"]["central"], (d["Tx"]["central"] + d["Tn"]["central"]) / 2, places=1)
+        self.assertAlmostEqual(d["Tdiur"]["central"], d["Tx"]["central"] - d["Tn"]["central"], places=1)
+        for f in ("Tbar", "Tdiur", "skz", "ggx_ms", "Pmsl"):
+            self.assertEqual(d[f]["pcts"], sorted(d[f]["pcts"]), f)
+
+    def test_extra_variables_optional(self):
+        d = self.days(extras=False)["2026-12-23"]
+        self.assertIsNotNone(d["Tx"])
+        self.assertIsNone(d["skz"])
+        self.assertIsNone(d["Pmsl"])
 
     def test_location_reported(self):
         out = fcmod.observatory_days(synthetic_blended(RUN, days=2))
@@ -197,6 +239,35 @@ class EvaluateTests(unittest.TestCase):
         # Wettest day of 2026 so far is likely, but an outside chance of a December record wins.
         f = self.find(evaluate({"days": [day("2026-12-23", rr=30.0)]}, make_records(), NOW), "RR_hi")
         self.assertEqual((f["scope"], f["level"]), ("monthly", "possible"))
+
+    def test_gust_record_notes_short_record(self):
+        f = self.find(evaluate({"days": [day("2026-12-23", ggx_ms=(31.0, 2.0))]}, make_records(), NOW), "ggx_ms_hi")
+        self.assertEqual(f["level"], "likely")
+        text = sentence(f)
+        self.assertIn("could see the strongest December gust on record (records from 2007)", text)
+        self.assertIn("**31.0 m/s (69 mph)**", text)
+
+    def test_low_pressure_record(self):
+        f = self.find(evaluate({"days": [day("2026-12-23", Pmsl=(964.0, 3.0))]}, make_records(), NOW), "Pmsl_lo")
+        self.assertIn("could see the lowest December sea-level pressure on record", sentence(f))
+        self.assertIn("forecast 09 UTC sea-level pressure **964.0 hPa**", sentence(f))
+
+    def test_sunniest_and_mean_temperature(self):
+        findings = evaluate({"days": [day("2026-12-23", skz=(7.6, 0.3), Tbar=(14.5, 1.0))]}, make_records(), NOW)
+        self.assertIn("could be the sunniest December day on record (records from 2009)",
+                      sentence(self.find(findings, "skz_hi")))
+        self.assertIn("could see the highest December daily mean temperature on record",
+                      sentence(self.find(findings, "Tbar_hi")))
+
+    def test_minor_variables_have_no_so_far_items(self):
+        recs = make_records(season_so_far={"season": "winter", "start": "2026-12-01", "label": "winter 2026/27",
+                                           "skz_hi": rec(2.5, "2026-12-11"), "ggx_ms_hi": rec(12.8, "2026-12-16")})
+        findings = evaluate({"days": [day("2026-12-23", skz=(5.0, 0.3), ggx_ms=(16.0, 1.0))]}, recs, NOW)
+        self.assertEqual([(f["kind"], f["scope"]) for f in findings], [("ggx_ms_hi", "season")])
+
+    def test_primary_variables_listed_first(self):
+        findings = evaluate({"days": [day("2026-12-23", tx=16.5, Tbar=(14.5, 1.0))]}, make_records(), NOW)
+        self.assertEqual([f["kind"] for f in findings], ["Tx_hi", "Tbar_hi"])
 
     def test_only_next_seven_days(self):
         self.assertEqual(evaluate({"days": [day("2026-12-28", tx=17.0)]}, make_records(), NOW), [])
@@ -360,6 +431,28 @@ class BuildOutlookTests(unittest.TestCase):
         self.assertEqual(out["headline"], "No records in sight for the next 7 days")
         self.assertEqual(len(out["days"]), 7)
         self.assertIn("close to the 1991–2020 average", out["summary"])
+
+    def test_month_records_line_and_average_rain(self):
+        days = [day(f"2026-12-{d:02d}", tx=8.0, tn=2.0, rr=1.0, spread=1) for d in range(22, 29)]
+        out = build_outlook({"days": days}, make_records(), NOW)
+        self.assertEqual(out["days"][0]["clim"]["RR"], 2.0)
+        mr = out["month_records"]
+        self.assertEqual(mr["month"], "December")
+        self.assertEqual([i["label"] for i in mr["items"]],
+                         ["Highest max", "Lowest max", "Highest min", "Lowest min", "Wettest day"])
+        self.assertEqual(mr["items"][3]["text"], "−13.4°C (13 December 1981)")
+
+    def test_month_records_switch_to_the_predominant_month(self):
+        now = utc(2026, 12, 28, 6)
+        days = [day((_date(2026, 12, 28) + timedelta(days=i)).isoformat(), tx=8.0, tn=2.0, spread=1)
+                for i in range(7)]   # 28–31 Dec, 1–3 Jan: December has 4 of 7
+        self.assertEqual(build_outlook({"days": days}, make_records(), now)["month_records"]["month"], "December")
+        now = utc(2026, 12, 29, 6)
+        days = [day((_date(2026, 12, 29) + timedelta(days=i)).isoformat(), tx=8.0, tn=2.0, spread=1)
+                for i in range(7)]   # 29–31 Dec, 1–4 Jan: January has 4 of 7
+        out = build_outlook({"days": days}, make_records(), now)
+        self.assertEqual(out["month_records"]["month"], "January")
+        self.assertIn("15.3°C (24 January 2024)", out["month_records"]["items"][0]["text"])
 
     def test_end_to_end_from_synthetic_blended(self):
         forecast = fcmod.observatory_days(synthetic_blended(RUN, temp_fn=lambda dt: 17.0, days=7))

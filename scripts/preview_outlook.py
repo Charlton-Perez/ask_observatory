@@ -96,12 +96,15 @@ def main():
     for item in outlook["items"]:
         print(f"  [{item['level']:>8} · {item['scope']:<11}] {item['text']}\n")
     print(f"  {outlook['summary']}\n")
-    print("  date        Tx p50 (p10–p90)       Tn p50 (p10–p90)       RR p50 (p10–p90)   avg Tx/Tn")
+    print("  date        Tx p50 (p10–p90)       Tn p50 (p10–p90)       RR p50 (p10–p90)       avg Tx/Tn/RR")
     for d in outlook["days"]:
         def t(x):
             return ("—" if not x else f"{x['central']} ({x['low']}–{x['high']})").ljust(22)
         clim = d.get("clim") or {}
-        print(f"  {d['date']}  {t(d['Tx'])} {t(d['Tn'])} {t(d['RR'])} {clim.get('Tx')}/{clim.get('Tn')}")
+        print(f"  {d['date']}  {t(d['Tx'])} {t(d['Tn'])} {t(d['RR'])} {clim.get('Tx')}/{clim.get('Tn')}/{clim.get('RR')}")
+    mr = outlook.get("month_records")
+    if mr:
+        print(f"\n  {mr['month']} records: " + " · ".join(f"{i['label']} {i['text']}" for i in mr["items"]))
     print(f"\n  {outlook['attribution']} {outlook['disclaimer']}")
 
 
