@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "stats": "python3 scripts/build_stats.py",
+    "test:py": "python3 -m unittest discover tests",
+    "outlook:sample": "mkdir -p public/dev && python3 scripts/preview_outlook.py --sample --json > public/dev/outlook_sample.json"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.54.0",

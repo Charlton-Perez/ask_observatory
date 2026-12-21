@@ -1,3 +1,9 @@
 {
-  "rewrites": [{ "source": "/api/(.*)", "destination": "/api/$1" }]
+  "rewrites": [{ "source": "/api/(.*)", "destination": "/api/$1" }],
+  "functions": {
+    "api/outlook.py": {
+      "includeFiles": "{ruao/**,data/records.json}",
+      "maxDuration": 30
+    }
+  }
 }

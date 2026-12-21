@@ -2,5 +2,11 @@ node_modules
 dist
 .env.local
 .env
+.vercel
+__pycache__/
+# Local-only: sample outlook for `vite` dev, and any raw Met Office responses
+# (DataHub terms forbid redistributing them, and this repo is public)
+public/dev/
+metoffice_raw/
 # Original extract file — public/ruao_data.csv is now the live source
 ruao_data_extract.csv

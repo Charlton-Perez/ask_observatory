@@ -254,6 +254,11 @@
   border-color: #d61926;
 }
 
+.exampleBtn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 /* Chat */
 .chatArea {
   display: flex;

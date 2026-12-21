@@ -1,0 +1,156 @@
+/* Front-page "Records to watch" card — University of Reading palette (see App.module.css) */
+
+.card {
+  background: #fff;
+  border-radius: 12px;
+  border-top: 4px solid #8e0915;
+  padding: 18px 20px;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.tag {
+  background: #8e0915;
+  color: #fff;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sample {
+  background: #fff4d6;
+  color: #7a5600;
+  border: 1px solid #e8c766;
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.headline {
+  flex: 1;
+  min-width: 220px;
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #4b0108;
+}
+
+.toggle {
+  background: none;
+  border: 1px solid #ddd3c8;
+  border-radius: 14px;
+  padding: 3px 12px;
+  font-size: 0.78rem;
+  color: #8e0915;
+  cursor: pointer;
+}
+.toggle:hover { border-color: #8e0915; }
+
+.items {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.itemText { flex: 1; }
+.itemText strong { color: #8e0915; }
+
+.level {
+  flex: 0 0 auto;
+  min-width: 104px;
+  text-align: center;
+  border-radius: 6px;
+  padding: 2px 6px;
+  margin-top: 2px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.likely   { background: #d61926; color: #fff; }
+.possible { background: #fdeceb; color: #8e0915; border: 1px solid #f0c8c5; }
+.near     { background: #f3efe9; color: #5a4a45; border: 1px solid #ddd3c8; }
+
+.summary {
+  font-size: 0.88rem;
+  color: #5a4a45;
+  line-height: 1.5;
+}
+
+.details summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  color: #8e0915;
+  font-weight: 600;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 10px;
+  font-size: 0.8rem;
+}
+.table th, .table td {
+  text-align: left;
+  padding: 5px 6px;
+  border-bottom: 1px solid #eee5dc;
+  vertical-align: top;
+}
+.table th { color: #888; font-weight: 600; }
+
+.range {
+  display: block;
+  color: #999;
+  font-size: 0.72rem;
+}
+
+.note {
+  margin-top: 6px;
+  font-size: 0.75rem;
+  color: #888;
+}
+
+.foot {
+  border-top: 1px solid #eee5dc;
+  padding-top: 10px;
+  font-size: 0.76rem;
+  line-height: 1.5;
+  color: #6a5f5f;
+}
+.foot strong { color: #434142; }
+.meta { color: #999; }
+
+.quiet {
+  font-size: 0.82rem;
+  color: #888;
+  padding: 4px 2px;
+}
+
+@media (max-width: 560px) {
+  .item { flex-direction: column; gap: 4px; }
+  .level { min-width: 0; }
+  .table th:nth-child(3), .table td:nth-child(3),
+  .table th:nth-child(5), .table td:nth-child(5) { display: none; }
+}

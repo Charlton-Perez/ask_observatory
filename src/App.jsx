@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { parseCSV, buildContext, buildDayIndex } from './dataParser'
+import { parseCSV, buildDayIndex } from './dataParser'
 import { createToolExecutor, describeToolCall, summarizeToolResult } from './toolExecutor'
+import Outlook from './Outlook'
 import styles from './App.module.css'
 
-const INVITE_TOKEN = import.meta.env.VITE_INVITE_TOKEN
 const OBSERVATORY_URL = 'https://research.reading.ac.uk/meteorology/atmospheric-observatory/'
 const LICENSE_URL = 'https://creativecommons.org/licenses/by/4.0/'
 
@@ -22,8 +22,37 @@ const EXAMPLE_QUESTIONS = [
 // few round trips: model → tool calls → results → model → … → answer.
 const MAX_TOOL_ROUNDS = 8
 
+// Invite token is checked server-side (/api/auth) so it never ships in the JS bundle.
+// Under plain `vite` (no /api routes) dev builds skip the check.
+async function checkAccess(token) {
+  if (!token) return false
+  try {
+    const res = await fetch('/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    })
+    if (res.status === 401) return false
+    if (res.ok) return true
+    throw new Error(`HTTP ${res.status}`)
+  } catch (e) {
+    if (import.meta.env.DEV) { console.warn('Auth endpoint unavailable in dev; allowing access.', e); return true }
+    return false
+  }
+}
+
+// Under plain `vite`, ?outlook=sample shows public/dev/outlook_sample.json, made with
+//   python scripts/preview_outlook.py --sample --json > public/dev/outlook_sample.json
+function outlookUrl(token) {
+  const sample = import.meta.env.DEV && new URLSearchParams(window.location.search).get('outlook') === 'sample'
+  return sample ? '/dev/outlook_sample.json' : `/api/outlook?token=${encodeURIComponent(token)}`
+}
+
 export default function App() {
-  const [hasAccess] = useState(() => new URLSearchParams(window.location.search).get('token') === INVITE_TOKEN)
+  const [access, setAccess] = useState('checking')   // checking | ok | denied
+  const hasAccess = access === 'ok'
+  const [outlook, setOutlook] = useState(null)
+  const [outlookLoading, setOutlookLoading] = useState(true)
   const [overview, setOverview] = useState(null)   // header card info
   const [slimContext, setSlimContext] = useState(null) // small context sent to the model
   const [executor, setExecutor] = useState(null)   // (name, input) => { result, isError }
@@ -38,28 +67,34 @@ export default function App() {
 
   const dismissBeta = () => { localStorage.setItem('ruaoBetaAck', '1'); setBetaAck(true) }
 
-  // Load and parse the dataset once on mount
+  useEffect(() => {
+    checkAccess(token).then(ok => setAccess(ok ? 'ok' : 'denied'))
+  }, [token])
+
   useEffect(() => {
     if (!hasAccess) return
+    // Slim context (coverage + normals + all-time records) is precomputed by
+    // scripts/build_stats.py, so the page is usable straight away.
+    fetch('/data/station_context.json')
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() })
+      .then(ctx => { setOverview(ctx.overview); setSlimContext(ctx) })
+      .catch(e => setLoadError('Could not load station summary: ' + e.message))
+
+    // The full daily record is only needed by the chat tools; load it alongside.
     fetch('/ruao_data.csv')
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text() })
       .then(text => {
-        const rows = parseCSV(text)
-        const ctx = buildContext(rows)
-        const dayIndex = buildDayIndex(rows)
-        setOverview(ctx.overview)
-        // Slim context: coverage + normals + all-time records. Everything else
-        // the model computes on demand through its tools.
-        setSlimContext({
-          overview: ctx.overview,
-          wmoNormals: ctx.wmoNormals,
-          allTimeExtremes: ctx.allTimeExtremes,
-        })
+        const dayIndex = buildDayIndex(parseCSV(text))
         const today = new Date().toISOString().slice(0, 10)
         setExecutor(() => createToolExecutor(dayIndex, today))
       })
       .catch(e => setLoadError('Could not load dataset: ' + e.message))
-  }, [hasAccess])
+
+    fetch(outlookUrl(token))
+      .then(r => (r.ok ? r.json() : { status: 'unavailable' }))
+      .catch(() => ({ status: 'unavailable' }))
+      .then(o => { setOutlook(o); setOutlookLoading(false) })
+  }, [hasAccess, token])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -159,6 +194,10 @@ export default function App() {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); askQuestion() }
   }
 
+  if (access === 'checking') {
+    return <div className={styles.gateWrap}><p className={styles.loading}>Checking access&hellip;</p></div>
+  }
+
   if (!hasAccess) {
     return (
       <div className={styles.gateWrap}>
@@ -211,10 +250,12 @@ export default function App() {
           <div className={styles.loading}><p className={styles.error}>{loadError}</p></div>
         )}
 
+        <Outlook outlook={outlook} loading={outlookLoading} compact={messages.length > 0} />
+
         {overview && (
           <>
             <div className={styles.dataCard}>
-              <span className={styles.dataTag}>Dataset loaded</span>
+              <span className={styles.dataTag}>{executor ? 'Dataset loaded' : 'Loading dataset…'}</span>
               <span className={styles.dataInfo}>
                 {overview.totalDays.toLocaleString()} daily records &mdash; {overview.startDate} to {overview.endDate}
               </span>
@@ -225,7 +266,7 @@ export default function App() {
                 <p className={styles.examplesLabel}>Try asking&hellip;</p>
                 <div className={styles.exampleList}>
                   {EXAMPLE_QUESTIONS.map(q => (
-                    <button key={q} className={styles.exampleBtn} onClick={() => askQuestion(q)}>
+                    <button key={q} className={styles.exampleBtn} onClick={() => askQuestion(q)} disabled={!executor}>
                       {q}
                     </button>
                   ))}
@@ -283,7 +324,7 @@ export default function App() {
               <button
                 className={styles.sendBtn}
                 onClick={() => askQuestion()}
-                disabled={!question.trim() || asking}
+                disabled={!question.trim() || asking || !executor}
               >
                 Ask
               </button>

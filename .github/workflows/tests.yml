@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  push:
+    branches: [v2]
+    paths-ignore:
+      - 'public/ruao_data.csv'
+      - 'public/data/**'
+      - 'data/**'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python tests (records outlook)
+        run: python -m unittest discover tests -v
+
+      - name: Stats build runs
+        run: python scripts/build_stats.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Front-end build
+        run: npm run build

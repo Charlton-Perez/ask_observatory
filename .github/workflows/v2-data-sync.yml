@@ -1,0 +1,56 @@
+name: v2 branch data sync
+
+# GitHub only runs scheduled workflows from the default branch, so this file must
+# exist on `main` to keep the `v2` preview's data current. It checks out `v2`,
+# runs the same fetch + stats build as daily-update.yml, and pushes to `v2`.
+# Delete it once v2 is merged into main (daily-update.yml then does the job).
+
+on:
+  schedule:
+    - cron: '30 * * * *'   # half past, so it never overlaps the main-branch run
+  workflow_dispatch:
+
+concurrency:
+  group: v2-data-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install requests
+
+      - name: Fetch recent observatory data
+        run: python scripts/fetch_ruao.py
+
+      - name: Rebuild precomputed statistics
+        run: python scripts/build_stats.py
+
+      - name: Commit and push to v2 if changed
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add public/ruao_data.csv public/data/station_context.json data/records.json
+          if git diff --staged --quiet; then
+            echo "No data changes — nothing to commit."
+            exit 0
+          fi
+          git commit -m "chore(v2): update observatory data and stats"
+          for attempt in 1 2 3; do
+            git pull --rebase --autostash origin v2 && git push origin HEAD:v2 && exit 0
+            echo "push attempt $attempt failed, retrying..."
+            sleep 5
+          done
+          echo "::error::could not push after 3 attempts"
+          exit 1
