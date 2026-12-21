@@ -51,7 +51,7 @@ v2 lives on the `v2` branch. Vercel deploys it as a preview alongside the live `
 Vercel env vars (Preview, and later Production):
 
 - `INVITE_TOKEN`: already exists. `VITE_INVITE_TOKEN` is no longer used and can be deleted.
-- `METOFFICE_API_KEY`: Weather DataHub **Blended Probabilistic** key. Without it the card says "not yet configured".
+- `METOFFICE_BLENDED_API_KEY`: Weather DataHub **Blended Probabilistic** key (`METOFFICE_API_KEY` is accepted as a fallback). Without it the card says "not yet configured".
 
 GitHub: `.github/workflows/v2-data-sync.yml` must be copied to **`main`**, because scheduled workflows only run from the default branch. It keeps `v2`'s CSV and stats current. Delete it after v2 is merged.
 

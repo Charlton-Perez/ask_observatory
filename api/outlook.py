@@ -10,7 +10,7 @@ The CDN caches responses (keyed on the full URL, including the token) for
 CACHE_SECONDS, and failures for ERROR_CACHE_SECONDS, so even a persistent
 error uses at most ~24 calls a day per CDN region, inside the free plan's 55.
 
-Env: METOFFICE_API_KEY (Blended Probabilistic key), INVITE_TOKEN
+Env: METOFFICE_BLENDED_API_KEY (or METOFFICE_API_KEY), INVITE_TOKEN
 (and optionally OBSERVATORY_LAT / _LON).
 """
 
@@ -33,7 +33,7 @@ ERROR_CACHE_SECONDS = 3600
 
 
 def make_outlook():
-    key = os.environ.get("METOFFICE_API_KEY")
+    key = os.environ.get("METOFFICE_BLENDED_API_KEY") or os.environ.get("METOFFICE_API_KEY")
     if not key:
         return {"status": "unavailable", "reason": "not_configured"}, ERROR_CACHE_SECONDS
     records = json.loads((ROOT / "data" / "records.json").read_text())

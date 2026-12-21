@@ -2,7 +2,7 @@
 """Preview the front-page outlook in the terminal.
 
   python scripts/preview_outlook.py                 live Met Office Blended forecast
-                                                    (METOFFICE_API_KEY from env or .env.local; 1 API call)
+                                                    (METOFFICE_BLENDED_API_KEY from env or .env.local; 1 API call)
   python scripts/preview_outlook.py --save-raw      …and keep the raw response in metoffice_raw/
   python scripts/preview_outlook.py --saved FILE    reuse a saved raw response (no API call)
   python scripts/preview_outlook.py --sample        synthetic forecast (mild spell, wet day, frost)
@@ -70,9 +70,9 @@ def main():
         response = json.loads(Path(args.saved).read_text())
     else:
         load_env_local()
-        key = os.environ.get("METOFFICE_API_KEY")
+        key = os.environ.get("METOFFICE_BLENDED_API_KEY") or os.environ.get("METOFFICE_API_KEY")
         if not key:
-            sys.exit("Set METOFFICE_API_KEY (or add it to .env.local), or use --sample / --saved.")
+            sys.exit("Set METOFFICE_BLENDED_API_KEY (or add it to .env.local), or use --sample / --saved.")
         response = fc.fetch(key)
         if args.save_raw:
             RAW_DIR.mkdir(exist_ok=True)
