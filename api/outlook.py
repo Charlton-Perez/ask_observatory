@@ -33,7 +33,7 @@ ERROR_CACHE_SECONDS = 3600
 
 
 def make_outlook():
-    key = os.environ.get("METOFFICE_BLENDED_API_KEY") or os.environ.get("METOFFICE_API_KEY")
+    key = (os.environ.get("METOFFICE_BLENDED_API_KEY") or os.environ.get("METOFFICE_API_KEY") or "").strip().strip("\"'")
     if not key:
         return {"status": "unavailable", "reason": "not_configured"}, ERROR_CACHE_SECONDS
     records = json.loads((ROOT / "data" / "records.json").read_text())
